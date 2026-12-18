@@ -1,0 +1,17 @@
+{
+  "name": "币安现货 7 日已收盘涨幅排名",
+  "universe": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT", "AVAXUSDT", "LTCUSDT", "TRXUSDT", "NEARUSDT", "HYPEUSDT", "SUIUSDT", "ZECUSDT"],
+  "metric": "ret7d_closed",
+  "sources": ["binance-spot-public"],
+  "window_days": 7,
+  "interval": "1d",
+  "review_hours": 24,
+  "expires_hours": 72,
+  "model": "deepseek-v4.1-flash",
+  "context_fraction": 0.25,
+  "slots": 3,
+  "timeout": 20,
+  "max_rounds": 32,
+  "max_add": 8,
+  "base_url": "https://data-api.binance.vision"
+}
