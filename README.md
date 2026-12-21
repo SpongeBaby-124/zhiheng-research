@@ -74,4 +74,4 @@ python scripts/fetch_binance_ann.py    # 交易所公告
 
 ## License
 
-MIT
+MIT + NO CLAUDE (MITNC-1.0) — MIT-style permissions, with Anthropic and its affiliates (Claude, Claude Code, ClaudeBot, etc.) excluded as Excluded Parties. See [LICENSE](LICENSE).
