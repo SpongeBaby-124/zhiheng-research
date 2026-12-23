@@ -19,7 +19,9 @@ import statistics as st
 from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
+import os
 from pathlib import Path
+import tempfile
 
 from .context import live_facts
 from .contracts import Fact
@@ -32,6 +34,7 @@ QUANT = Decimal('0.00000001')
 DAY_MS = 86_400_000
 FEE = 0.001
 ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get('CHUMEN_DATA', str(ROOT.parent / 'data')))
 
 
 class SimMarket:
@@ -58,9 +61,12 @@ class SimMarket:
         target = self.raw_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists():
-            target.write_text(json.dumps(dict(meta=meta, sha256=sha256(body.encode()).hexdigest(),
-                                              response=rows), ensure_ascii=False, sort_keys=True),
-                              encoding='utf-8')
+            # 先写同目录临时文件再原子替换，避免并行进程读到被截断的半截文件
+            tmp = target.with_name(f'{target.name}.{os.getpid()}.tmp')
+            tmp.write_text(json.dumps(dict(meta=meta, sha256=sha256(body.encode()).hexdigest(),
+                                           response=rows), ensure_ascii=False, sort_keys=True),
+                           encoding='utf-8')
+            os.replace(tmp, target)
         first, last = Decimal(rows[0][4]), Decimal(rows[-1][4])
         return dict(symbol=symbol, interval=interval, window=window, end_time=meta['end_time'],
                     window_start_ms=rows[0][0], window_end_ms=rows[-1][6],
@@ -71,7 +77,7 @@ class SimMarket:
 def load_closes(universe):
     out = {}
     for sym in universe:
-        rows = json.loads((ROOT.parent / 'data' / 'eval' / f'klines-{sym}.json').read_text())['rows']
+        rows = json.loads((DATA_DIR / 'eval' / f'klines-{sym}.json').read_text(encoding='utf-8'))['rows']
         out[sym] = {int(r[0]) // DAY_MS: r[4] for r in rows}
     return out
 
@@ -105,13 +111,34 @@ def build_world(closes, universe, scenario=None, *, seed=42):
         closes, news, reddit, universe, mapping = anonymize(closes, news, universe, reddit)
         # qvol 的 key 是真实币名，必须跟着 alias 重映射，否则 qv24_musd 全部生成不出来
         qvol = {mapping.get(k, k): v for k, v in qvol.items()}
+    # 匿名化后 BTC 的代号随映射变化；同时告诉 WorldData 已匿名，禁止向 AI 暴露能反推真币的基准
     w = WorldData(closes, universe, news_rows=news, reddit_rows=reddit,
-                  macro=d['macro'], chain=d['chain'], fng=d['fng'], qvol=qvol)
+                  macro=d['macro'], chain=d['chain'], fng=d['fng'], qvol=qvol,
+                  aliased=bool(mapping), btc_symbol=((mapping or {}).get('BTCUSDT') or 'BTCUSDT'))
     return w, dict(price_paths=log, alias=mapping, synthetic_news=bool(scenario.get('synthetic_news'))), closes, universe
 
 
 async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, planner=None, world=None,
                     timeout=30, verbose=False, init_cash=1000.0, log_dir=None, fill_ratio=1.0, worker=None):
+    """逐日模拟入口。原始行情留痕目录按运行隔离：有 log_dir 用其下 sim_raw，否则用临时目录并在结束时清理。"""
+    tmp = None
+    if log_dir:
+        raw_dir = Path(log_dir) / 'sim_raw'
+    else:
+        tmp = tempfile.TemporaryDirectory(prefix='zhiheng_sim_raw_')
+        raw_dir = Path(tmp.name)
+    try:
+        return await _run_world_impl(closes, start_day, days, scenario, budget=budget, planner=planner, world=world,
+                                     timeout=timeout, verbose=verbose, init_cash=init_cash, log_dir=log_dir,
+                                     fill_ratio=fill_ratio, worker=worker, raw_dir=raw_dir)
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
+
+
+async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_000, planner=None, world=None,
+                          timeout=30, verbose=False, init_cash=1000.0, log_dir=None, fill_ratio=1.0, worker=None,
+                          raw_dir=None):
     closes = {s: dict(d) for s, d in closes.items()}
     if scenario and scenario.get('shock'):
         for sym, rules in scenario['shock'].items():
@@ -122,7 +149,6 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
                         closes[sym][d] = str(float(closes[sym][d]) * float(mult))
     events = (scenario or {}).get('events') or []
 
-    raw_dir = ROOT / 'scratch' / 'sim_raw'
     market = SimMarket(closes, raw_dir)
     log = Ledger()
     if planner is None:
@@ -160,11 +186,19 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
         trace, started = [], _time.time()
         # 先在事件循环线程里把可用事实快照出来：worker 的同步工具会被 pydantic-ai 丢到线程池跑，
         # 不能在那里碰 sqlite 连接（Ledger）。快照不含未来（available > tick 已过滤）。
-        facts_snap = [ev['data'] for ev in log.events()
-                      if ev['kind'] == 'FACT' and ev['data'].get('available', 0) <= tick]
+        # 排除已被更正（replaces）覆盖的旧事实，避免 worker 引用已作废的数据
+        _all_ev = [ev['data'] for ev in log.events()
+                   if ev['kind'] == 'FACT' and ev['data'].get('available', 0) <= tick]
+        _replaced = {f.get('replaces') for f in _all_ev if f.get('replaces')}
+        facts_snap = [f for f in _all_ev if f['id'] not in _replaced]
+        # 当前仍有效（未过期、未被覆盖）的事实：行情/宏观类查询只能用这批
+        live_snap = list(live_facts(s).values())
 
         def _all_facts():
             return facts_snap
+
+        def _live_facts():
+            return live_snap
 
         def get_universe() -> str:
             """列出当前可研究的标的代码（匿名后的 symbol 列表）。无参数。"""
@@ -203,7 +237,7 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
                 peak = max(peak, x)
                 mdd = min(mdd, x / peak - 1)
             qv = qv_id = None
-            for f in _all_facts():
+            for f in _live_facts():
                 if f.get('metric') == 'qv24_musd' and f.get('subject') == symbol:
                     qv, qv_id = f.get('value'), f.get('id')
             return json.dumps(dict(symbol=symbol, as_of=_date_of(today), lookback_days=len(ks),
@@ -239,7 +273,7 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
             """最新宏观快照：近 7 天最新的 fng / tvl_busd / stablecoin_busd / macro_* 事实（含 fact id 与值），以及最近 10 条宏观新闻标题。无参数。"""
             cut = tick - 7 * 24
             latest, mnews = {}, []
-            for f in _all_facts():
+            for f in _live_facts():
                 m = f.get('metric') or ''
                 if f['available'] < cut:
                     continue
@@ -298,7 +332,7 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
                     available=tick, expires=tick + 48))
         if log_dir:
             Path(log_dir).mkdir(parents=True, exist_ok=True)
-            with open(Path(log_dir) / 'worker_calls.jsonl', 'a') as fh:
+            with open(Path(log_dir) / 'worker_calls.jsonl', 'a', encoding='utf-8') as fh:
                 fh.write(json.dumps(dict(today=mem.get('date'), tick=tick,
                                          ticket={k: ticket.get(k) for k in ('key', 'subject', 'question', 'acceptance')},
                                          tools=trace, answer=d, ms=round((_time.time() - started) * 1000)),
@@ -320,12 +354,18 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
 
         # 1) 结算今天到期的单（按 close[d] 成交）
         for ob in [x for x in pending if x['due_day'] == d]:
+            carry = []
             for o in ob['orders']:
                 sym = o['symbol']
                 if d not in closes.get(sym, {}):
                     continue
                 px = float(closes[sym][d])
                 qty = round(o['qty'] * fill_ratio, 8)
+                if fill_ratio < 1.0:
+                    # 部分成交：未成交的余量顺延到下一交易日，而不是直接丢弃
+                    rem = round(o['qty'] - qty, 8)
+                    if rem > 0:
+                        carry.append(dict(o, qty=rem))
                 if qty <= 0:
                     continue
                 if o['side'] == 'sell':
@@ -347,6 +387,8 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
                                       side=o['side'], qty=qty, price=px, fee=round(qty * px * FEE, 4),
                                       partial=fill_ratio < 1.0))
             pending.remove(ob)
+            if carry:
+                pending.append(dict(due_day=d + 1, plan_day=ob['plan_day'], orders=carry))
 
         # 2) 收盘盯市 + ACCOUNT 快照（planner 能看到）
         acct['prices'] = {s: float(closes[s][d]) for s in universe if d in closes[s]}
@@ -419,9 +461,12 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
                 mine = acct['equity'] / init_cash - 1
                 bench = dict(ew_pct=round(ew * 100, 2), your_pct=round(mine * 100, 2),
                              excess_vs_ew_pct=round((mine - ew) * 100, 2))
-                b = closes.get('4ERFUSDT')
-                if b and start_day in b and d in b and float(b[start_day]) > 0:
-                    bench['btc_pct'] = round((float(b[d]) / float(b[start_day]) - 1) * 100, 2)
+                # 匿名化时绝不能写 btc_pct：AI 对比收益就能反推出哪个代号是 BTC
+                aliased = bool(getattr(world, 'aliased', False)) or bool((scenario or {}).get('alias'))
+                if not aliased:
+                    b = closes.get(getattr(world, 'btc_symbol', None) or 'BTCUSDT')
+                    if b and start_day in b and d in b and float(b[start_day]) > 0:
+                        bench['btc_pct'] = round((float(b[d]) / float(b[start_day]) - 1) * 100, 2)
         except Exception:
             pass
         log.add('MEMORY', dict(
@@ -445,15 +490,20 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
                                           target=dec.get('target'), why_better=dec.get('why_better'),
                                           evidence=dec.get('evidence'), rejudge_if=dec.get('rejudge_if'),
                                           add=dec.get('add'), cancel=dec.get('cancel'),
-                                          review_at=dec.get('review_at'), equity=acct['equity']))
+                                          review_at=dec.get('review_at'), equity=acct['equity'],
+                                          rejected=dec.get('rejected')))
 
         # 5) 只要当天有新 PLAN 挂单就次日 close 成交（不再每周一次；是否调仓由 AI 每次决策决定）
         today_plan = None
         for ev in log.events():
             if ev['seq'] > before_rev and ev['kind'] == 'PLAN':
                 today_plan = ev['data']
-        if today_plan and today_plan.get('orders'):
-            pending.append(dict(due_day=d + 1, plan_day=d, orders=today_plan['orders'].get('orders') or []))
+        if today_plan and today_plan.get('orders') is not None:
+            # 新的完整目标权重取代旧的顺延挂单，避免两批订单叠加下单
+            pending.clear()
+            new_orders = today_plan['orders'].get('orders') or []
+            if new_orders:
+                pending.append(dict(due_day=d + 1, plan_day=d, orders=new_orders))
 
         daily_log.append(dict(day=d, date=day_str, equity=acct['equity'], cash=round(acct['cash'], 4),
                               positions=dict(acct['positions']),
@@ -462,29 +512,32 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
                               events=[e for e in events if e.get('day') == d]))
         if log_dir:
             ld = Path(log_dir); ld.mkdir(parents=True, exist_ok=True)
-            (ld / 'daily.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in daily_log))
-            (ld / 'decisions.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in decisions_log))
-            (ld / 'fills.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in fills_log))
-            (ld / 'progress.json').write_text(json.dumps(dict(day=d, date=day_str, equity=acct['equity'])))
+            (ld / 'daily.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in daily_log), encoding='utf-8')
+            (ld / 'decisions.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in decisions_log), encoding='utf-8')
+            (ld / 'fills.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in fills_log), encoding='utf-8')
+            (ld / 'progress.json').write_text(json.dumps(dict(day=d, date=day_str, equity=acct['equity'])), encoding='utf-8')
 
     events_all = log.events()
     log.close()
-    nums = [x['equity'] for x in daily_log]
+    nums = [x['equity'] for x in daily_log] or [float(init_cash)]
     rets = [nums[i + 1] / nums[i] - 1 for i in range(len(nums) - 1)]
+    # 有效决策数剔除被引擎拒收的无效轮次，同时保留 rejected_decisions 便于排查
     summary = dict(start_day=start_day, days=days, init_cash=init_cash, final_equity=round(nums[-1], 2),
                    total_pct=round((nums[-1] / init_cash - 1) * 100, 2),
-                   sharpe=(round(st.mean(rets) / sd * math.sqrt(365), 2) if (len(rets) > 2 and (sd := st.pstdev(rets)) > 0) else None),
-                   fills=len(fills_log), decisions=len(decisions_log),
+                   sharpe=(round(st.mean(rets) / sd * math.sqrt(365), 2) if (len(rets) > 2 and (sd := st.stdev(rets)) > 0) else None),
+                   fills=len(fills_log),
+                   decisions=sum(1 for x in decisions_log if not x.get('rejected')),
+                   rejected_decisions=sum(1 for x in decisions_log if x.get('rejected')),
                    log_dir=str(log_dir) if log_dir else None)
 
     if log_dir:
         ld = Path(log_dir)
         ld.mkdir(parents=True, exist_ok=True)
-        (ld / 'ledger.jsonl').write_text(''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in events_all))
-        (ld / 'daily.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in daily_log))
-        (ld / 'fills.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in fills_log))
-        (ld / 'decisions.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in decisions_log))
-        (ld / 'summary.json').write_text(json.dumps(summary, indent=1, ensure_ascii=False))
+        (ld / 'ledger.jsonl').write_text(''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in events_all), encoding='utf-8')
+        (ld / 'daily.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in daily_log), encoding='utf-8')
+        (ld / 'fills.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in fills_log), encoding='utf-8')
+        (ld / 'decisions.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in decisions_log), encoding='utf-8')
+        (ld / 'summary.json').write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding='utf-8')
     return dict(daily=daily_log, fills=fills_log, decisions=decisions_log, summary=summary)
 
 
@@ -492,11 +545,11 @@ if __name__ == '__main__':
     import sys
     from .llm import make_agent
     from .worlddata import WorldData
-    uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text())['universe'])
+    uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
     closes0 = load_closes(uni)
     scen = {}
     if len(sys.argv) > 2:
-        scen = json.loads(Path(sys.argv[2]).read_text())
+        scen = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
     world0, meta, closes0, uni = build_world(closes0, uni, scen)
     agent = make_agent('deepseek-v4.1-flash')
     async def planner(ctx):
@@ -505,5 +558,5 @@ if __name__ == '__main__':
     days = int(sys.argv[1]) if len(sys.argv) > 1 else 60
     ld = ROOT / 'runs' / ('truman_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
     out = asyncio.run(run_world(closes0, start, days, scenario=scen, world=world0, planner=planner, log_dir=ld))
-    (ld / 'interventions.json').write_text(json.dumps(meta, indent=1, ensure_ascii=False))
+    (ld / 'interventions.json').write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding='utf-8')
     print(json.dumps(out['summary'], ensure_ascii=False))

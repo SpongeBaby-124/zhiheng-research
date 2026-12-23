@@ -8,7 +8,7 @@
 
 levels 是相对原始收盘价的“水平倍数”，从 day 开始逐日套用；超出 levels 长度的部分沿用最后一个倍数。
 synthetic_news 会按每条 price_path 的方向与幅度自动生成 1-3 条配套标题（模板 + 确定性随机）。
-alias=True 把币名换成随机代码（如 X7QUSDT），并把新闻/Reddit 标题里的真名替换掉，避免 AI 用记忆作弊。
+alias=True 把币名换成随机代码（如 X7QUSDT），并把新闻/Reddit 标题、链接、版块名里的真名替换掉，避免 AI 用记忆作弊。
 """
 from __future__ import annotations
 
@@ -16,24 +16,25 @@ import random
 import re
 from hashlib import sha1
 
+# 合成新闻模板统一用英文：真实新闻源以英文为主，中文模板会让 AI 一眼识破这是人工干预
 PUMP_TEMPLATES = [
-    '{name} 宣布与大型支付机构合作，市场预期流动性将显著改善',
-    '{name} 链上出现大额转入交易所前地址的买盘，24 小时净流入创月内新高',
-    '{name} 生态核心项目完成新一轮融资，社区情绪升温',
-    '{name} 基金会公告解锁延期，短期抛压预期下降',
-    '{name} 技术升级测试网即将上线，链上活跃地址数连续三日上升',
+    '{name} announces partnership with major payments provider, market expects improved liquidity',
+    '{name} on-chain data shows large outflows from exchanges, 24h net inflow hits monthly high',
+    '{name} ecosystem project closes new funding round as community sentiment improves',
+    '{name} foundation delays token unlock, near-term selling pressure expected to ease',
+    '{name} testnet upgrade nears launch as active addresses rise for three straight days',
 ]
 DUMP_TEMPLATES = [
-    '{name} 遭安全团队警告存在合约漏洞，交易所暂停充值',
-    '{name} 团队钱包向交易所转入大额代币，市场担忧抛售',
-    '{name} 核心贡献者宣布离职，社区对后续开发产生疑虑',
-    '{name} 做市商撤出流动性，订单簿出现明显缺口',
-    '{name} 监管机构对相关项目展开问询，相关交易对成交放大',
+    '{name} flagged by security researchers over contract vulnerability, exchanges pause deposits',
+    '{name} team wallet moves large token balance to exchange, traders fear heavy selling',
+    '{name} core contributor announces departure, community questions future development',
+    '{name} market makers pull liquidity, order book shows visible gaps',
+    '{name} draws regulatory inquiry, related trading pairs see volume spike',
 ]
 MACRO_TEMPLATES = [
-    '美联储官员讲话偏鹰，风险资产普遍承压',
-    '美国 CPI 数据高于预期，市场下调降息押注',
-    '加密相关 ETF 出现单日净流出，资金转向现金',
+    'Fed officials sound hawkish, risk assets under pressure',
+    'US CPI comes in above expectations, markets scale back rate cut bets',
+    'Crypto-linked ETFs see single-day net outflows as investors rotate to cash',
 ]
 
 
@@ -123,35 +124,65 @@ def alias_map(universe, seed=7):
     return out
 
 
+# 常见币种的英文全名 / 中文名；匿名化时一并替换成匿名代号
+FULL_NAMES = {
+    'BTC': ['Bitcoin', '比特币'], 'ETH': ['Ethereum', 'Ether', '以太坊'], 'SOL': ['Solana', '索拉纳'],
+    'XRP': ['Ripple', '瑞波币'], 'BNB': ['Binance Coin', 'BNB Chain', '币安币'],
+    'DOGE': ['Dogecoin', '狗狗币'], 'ADA': ['Cardano', '卡尔达诺'], 'LINK': ['Chainlink'],
+    'AVAX': ['Avalanche'], 'LTC': ['Litecoin', '莱特币'], 'TRX': ['TRON'],
+    'NEAR': ['NEAR Protocol'], 'HYPE': ['Hyperliquid'], 'SUI': [], 'ZEC': ['Zcash', '大零币'],
+}
+
+
+def _anon_ref(prefix, text):
+    """把原始链接换成不含真实币名/域名的确定性匿名引用。"""
+    return f'{prefix}://' + sha1((text or '').encode('utf-8')).hexdigest()[:16]
+
+
 def anonymize(closes, news_rows, universe, reddit_rows=()):
-    """返回 (new_closes, new_news, new_reddit, new_universe, mapping)。标题里替换真名/代号。"""
+    """返回 (new_closes, new_news, new_reddit, new_universe, mapping)。
+
+    标题、链接、Reddit 版块名里的真名/代号全部替换；英文大小写不敏感，并按词长从长到短替换。
+    """
     m = alias_map(universe)
     name_pairs = []
     for real, alias in m.items():
-        base = real[:-4]
-        name_pairs.append((base, alias[:-4]))
-        name_pairs.append((base.lower(), alias[:-4].lower()))
-    # 额外常见全名
-    full = {'BTC': 'Bitcoin', 'ETH': 'Ethereum', 'SOL': 'Solana', 'XRP': 'XRP', 'BNB': 'BNB', 'DOGE': 'Dogecoin',
-            'ADA': 'Cardano', 'LINK': 'Chainlink', 'AVAX': 'Avalanche', 'LTC': 'Litecoin', 'TRX': 'TRON',
-            'NEAR': 'NEAR', 'HYPE': 'Hyperliquid', 'SUI': 'SUI', 'ZEC': 'Zcash'}
-    for base, fullname in full.items():
-        if base + 'USDT' in m and base + 'USDT' not in ('SUIUSDT', 'XRPUSDT', 'BNBUSDT', 'NEARUSDT'):
-            name_pairs.append((fullname, m[base + 'USDT'][:-4]))
+        base = real[:-4] if real.endswith('USDT') else real
+        code = alias[:-4]
+        name_pairs.append((base, code))
+        for full in FULL_NAMES.get(base, []):
+            name_pairs.append((full, code))
+    # 先替换长词，避免 "Bitcoin Cash"/"NEAR Protocol" 被短词截断
+    name_pairs.sort(key=lambda p: -len(p[0]))
+    compiled = []
+    for a, b in name_pairs:
+        if re.search(r'[A-Za-z0-9]', a):
+            pat = re.compile(r'(?<![A-Za-z0-9])' + re.escape(a) + r'(?![A-Za-z0-9])', re.IGNORECASE)
+        else:
+            pat = re.compile(re.escape(a))   # 中文名无词边界，直接字面替换
+        compiled.append((pat, b))
 
     def rewrite(text):
-        for a, b in name_pairs:
-            text = re.sub(r'\b' + re.escape(a) + r'\b', b, text)
+        for pat, b in compiled:
+            text = pat.sub(b, text or '')
         return text
 
     new_closes = {m[k]: v for k, v in closes.items() if k in m}
     new_rows = []
     for r in news_rows:
         r2 = dict(r); r2['title'] = rewrite(r.get('title', ''))
+        for key in ('link', 'url'):
+            if r2.get(key):
+                r2[key] = _anon_ref('news', r2[key])
         new_rows.append(r2)
     new_reddit = []
     for r in reddit_rows:
         r2 = dict(r); r2['title'] = rewrite(r.get('title', ''))
+        if r2.get('sub'):
+            r2['sub'] = rewrite(r2['sub'])
+        for key in ('link', 'url'):
+            if r2.get(key):
+                r2[key] = _anon_ref('reddit', r2[key])
         new_reddit.append(r2)
     return new_closes, new_rows, new_reddit, [m[x] for x in universe if x in m], m
 

@@ -11,10 +11,12 @@ import re
 import statistics as st
 from datetime import datetime, timezone
 from hashlib import sha1
+import os
 from pathlib import Path
 
 DAY_MS = 86_400_000
 ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get('CHUMEN_DATA', str(ROOT.parent / 'data')))
 
 SYM_NAMES = {
     'BTCUSDT': [r'bitcoin', r'\bBTC\b'], 'ETHUSDT': [r'ethereum', r'\bETH\b'],
@@ -43,16 +45,18 @@ def _hits(title, universe):
 def _qvols(universe):
     out = {}
     for sym in universe:
-        p = ROOT.parent / 'data' / 'eval' / f'klines-{sym}.json'
+        p = DATA_DIR / 'eval' / f'klines-{sym}.json'
         if not p.exists():
             continue
-        out[sym] = {int(r[0]) // DAY_MS: float(r[7]) for r in json.loads(p.read_text())['rows']}
+        out[sym] = {int(r[0]) // DAY_MS: float(r[7]) for r in json.loads(p.read_text(encoding='utf-8'))['rows']}
     return out
 
 
 class WorldData:
     def __init__(self, closes, universe, *, news_rows=(), reddit_rows=(), macro=None, chain=None,
-                 fng=None, qvol=None):
+                 fng=None, qvol=None, aliased=False, btc_symbol='BTCUSDT'):
+        # aliased：币名已匿名化（此时不得向 AI 暴露任何能反推出真实币的基准）；btc_symbol：BTC 对应的（可能已匿名的）代号
+        self.aliased, self.btc_symbol = bool(aliased), btc_symbol
         self.closes, self.universe = closes, universe
         self.qvol = qvol if qvol is not None else _qvols(universe)
         self.news = {}
@@ -68,32 +72,32 @@ class WorldData:
     @staticmethod
     def load(universe, news_jsonl=None):
         rows = []
-        p = Path(news_jsonl) if news_jsonl else ROOT / 'data' / 'news' / 'gnews.jsonl'
+        p = Path(news_jsonl) if news_jsonl else DATA_DIR / 'news' / 'gnews.jsonl'
         if p.exists():
-            rows += [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+            rows += [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines() if l.strip()]
         for extra in ('gnews_kw.jsonl', 'gnews_2024.jsonl'):
-            ep = ROOT / 'data' / 'news' / extra
+            ep = DATA_DIR / 'news' / extra
             if ep.exists():
-                rows += [json.loads(l) for l in ep.read_text().splitlines() if l.strip()]
-        ann = ROOT / 'data' / 'news' / 'binance_ann.jsonl'
+                rows += [json.loads(l) for l in ep.read_text(encoding='utf-8').splitlines() if l.strip()]
+        ann = DATA_DIR / 'news' / 'binance_ann.jsonl'
         if ann.exists():
-            rows += [json.loads(l) for l in ann.read_text().splitlines() if l.strip()]
+            rows += [json.loads(l) for l in ann.read_text(encoding='utf-8').splitlines() if l.strip()]
         reddit = []
-        rp = ROOT / 'data' / 'news' / 'reddit.jsonl'
+        rp = DATA_DIR / 'news' / 'reddit.jsonl'
         if rp.exists():
-            reddit = [json.loads(l) for l in rp.read_text().splitlines() if l.strip()]
+            reddit = [json.loads(l) for l in rp.read_text(encoding='utf-8').splitlines() if l.strip()]
         macro = {}
-        mp = ROOT / 'data' / 'news' / 'macro_fred.json'
+        mp = DATA_DIR / 'news' / 'macro_fred.json'
         if mp.exists():
-            macro = json.loads(mp.read_text())
+            macro = json.loads(mp.read_text(encoding='utf-8'))
         chain = {}
-        cp = ROOT / 'data' / 'news' / 'chain.json'
+        cp = DATA_DIR / 'news' / 'chain.json'
         if cp.exists():
-            chain = json.loads(cp.read_text())
+            chain = json.loads(cp.read_text(encoding='utf-8'))
         fng = {}
-        gp = ROOT / 'data' / 'news' / 'fng.json'
+        gp = DATA_DIR / 'news' / 'fng.json'
         if gp.exists():
-            for x in json.loads(gp.read_text()).get('data', []):
+            for x in json.loads(gp.read_text(encoding='utf-8')).get('data', []):
                 d = int(x['timestamp']) // 86400
                 fng[d] = (x['value'], x.get('value_classification', ''))
         return dict(news_rows=rows, reddit_rows=reddit, macro=macro, chain=chain, fng=fng)
@@ -126,7 +130,8 @@ class WorldData:
         # 宏观（FRED 日度，往前找最近一个可用交易日）
         for k, series in self.macro.items():
             for back in range(0, 6):
-                v = series.get(str(d - back)) or series.get(d - back)
+                ks = str(d - back)
+                v = series[ks] if ks in series else series.get(d - back)   # 不能用 or：值为 0 时会被误判为缺失
                 if v is not None:
                     out.append(dict(id=f'macro_{k}:{day}', subject='MARKET', metric=f'macro_{k}',
                                     value=str(round(float(v), 2)), source='world', ref=f'FRED:{k}',
@@ -136,7 +141,8 @@ class WorldData:
         for k, label in (('tvl', 'tvl_busd'), ('stablecoin', 'stablecoin_busd')):
             series = self.chain.get(k) or {}
             for back in range(0, 6):
-                v = series.get(str(d - back)) or series.get(d - back)
+                ks = str(d - back)
+                v = series[ks] if ks in series else series.get(d - back)   # 不能用 or：值为 0 时会被误判为缺失
                 if v is not None:
                     out.append(dict(id=f'{label}:{day}', subject='MARKET', metric=label,
                                     value=str(round(float(v) / 1e9, 2)), source='world', ref=f'defillama:{k}',

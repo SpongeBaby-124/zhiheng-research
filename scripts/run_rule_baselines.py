@@ -52,31 +52,36 @@ def main():
     ap.add_argument('--scenario', default='scenarios/round2.json')
     ap.add_argument('--start', type=int, default=20376)
     ap.add_argument('--days', type=int, default=60)
-    ap.add_argument('--ai-decisions', default='runs/truman_round3_20261218_113404/decisions.jsonl')
+    ap.add_argument('--ai-decisions', default=None, help='可选：AI 决策 decisions.jsonl，用于敞口匹配基线')
     a = ap.parse_args()
 
-    uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text())['universe'])
+    uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
     closes = load_closes(uni)
-    scen = json.loads((ROOT / a.scenario).read_text())
+    scen = json.loads((ROOT / a.scenario).read_text(encoding='utf-8'))
     world, meta, closes, uni = build_world(closes, uni, scen, seed=11)
 
     expo = {}
-    for line in open(ROOT / a.ai_decisions):
-        if not line.strip():
-            continue
-        d = json.loads(line)
-        if d.get('action') == 'publish' and isinstance(d.get('target'), list):
-            expo[d['day']] = sum(float(t['weight']) for t in d['target'])
+    if a.ai_decisions and Path(a.ai_decisions).exists():
+        for line in open(a.ai_decisions, encoding='utf-8'):
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            if d.get('action') == 'publish' and isinstance(d.get('target'), list):
+                expo[d['day']] = sum(float(t['weight']) for t in d['target'])
+    else:
+        print('skip top7_exposure_matched: 无 --ai-decisions', flush=True)
 
     results = {}
-    for name, planner in [('top7_daily', make_planner(None)),
-                          ('top7_exposure_matched', make_planner(expo))]:
+    arms = [('top7_daily', make_planner(None))]
+    if expo: arms.append(('top7_exposure_matched', make_planner(expo)))
+    for name, planner in arms:
         ld = ROOT / 'runs' / f'rule_{name}_{a.start}_{a.days}'
         out = asyncio.run(run_world(closes, a.start, a.days, scenario=scen, world=world,
                                     planner=planner, timeout=60, log_dir=ld, worker=None))
         results[name] = out['summary']
         print(name, json.dumps(out['summary'], ensure_ascii=False))
-    (ROOT / 'runs' / 'rule_baselines.json').write_text(json.dumps(results, indent=1, ensure_ascii=False))
+    (ROOT / 'runs' / 'rule_baselines.json').parent.mkdir(parents=True, exist_ok=True)
+    (ROOT / 'runs' / 'rule_baselines.json').write_text(json.dumps(results, indent=1, ensure_ascii=False), encoding='utf-8')
 
 
 if __name__ == '__main__':

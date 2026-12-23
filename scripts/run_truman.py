@@ -32,10 +32,11 @@ def main():
     ap.add_argument('--init-cash', type=float, default=1000.0)
     a = ap.parse_args()
 
-    uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text())['universe'])
+    uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
     closes = load_closes(uni)
-    scen = json.loads((ROOT / a.scenario).read_text()) if a.scenario and Path(a.scenario).exists() else {}
+    scen = json.loads((ROOT / a.scenario).read_text(encoding='utf-8')) if a.scenario and Path(a.scenario).exists() else {}
     start = int(datetime.strptime(a.start, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()) // 86400
+    start_day = start + a.days_start   # 实际起跑日，--review-every 的复核节奏以它为基准
     world, meta, closes, uni = build_world(closes, uni, scen, seed=11)
     event_days = set()
     for k in ('price_paths', 'fake_coins'):
@@ -59,22 +60,23 @@ def main():
         return (await agent.run(json.dumps(ctx, ensure_ascii=False, sort_keys=True))).output
 
     ld = ROOT / 'runs' / f'truman_{a.out_tag}_{datetime.now().strftime("%Y%m%d_%H%M%S")}'
-    ld.mkdir(parents=True, exist_ok=True); (ld / 'prompt.txt').write_text(instr)
-    out = asyncio.run(run_world(closes, start + a.days_start, a.days, scenario=scen, world=world,
-                                planner=planner, timeout=420, log_dir=ld, budget=a.budget, worker=worker, init_cash=a.init_cash))
-    (ld / 'interventions.json').write_text(json.dumps(meta, indent=1, ensure_ascii=False))
-    try:  # 两次对照：固定持仓看权重、固定等权看选股（只用账本，不调模型）
+    ld.mkdir(parents=True, exist_ok=True); (ld / 'prompt.txt').write_text(instr, encoding='utf-8')
+    out = asyncio.run(run_world(closes, start_day, a.days, scenario=scen, world=world,
+                                planner=planner, timeout=420, log_dir=ld, budget=a.budget, worker=worker,
+                                init_cash=a.init_cash))
+    (ld / 'interventions.json').write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding='utf-8')
+    try:  # two ablations: fixed picks -> weight ability; equal weights -> selection ability (ledger-only)
         import ablation_report
         rep = ablation_report.build_report(ld)
-        (ld / 'ablation.json').write_text(json.dumps(rep, ensure_ascii=False, indent=1))
+        (ld / 'ablation.json').write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding='utf-8')
         out['ablation'] = dict(weight_diff=rep['weight_ability']['diff'],
                                selection_diff=rep['selection_ability']['diff'])
-    except Exception as e:  # 对照失败不影响主结果
+    except Exception as e:
         print('ablation skipped:', e)
     try:  # per-symbol audit: prev weight -> target -> cited facts -> rejudge_if
         import decision_audit
         rows = decision_audit.audit(ld)
-        (ld / 'decision_audit.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in rows))
+        (ld / 'decision_audit.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in rows), encoding='utf-8')
     except Exception as e:
         print('audit skipped:', e)
     print(json.dumps(dict(ld=str(ld), **out['summary'], **({'ablation': out['ablation']} if 'ablation' in out else {})),
