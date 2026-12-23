@@ -87,6 +87,39 @@ class BackoffTransportTests(unittest.TestCase):
 
         self.assertLessEqual(run(go()), 2)
 
+    def test_retries_transport_error_then_succeeds(self):
+        async def go():
+            calls = {'n': 0}
+
+            class FlakyInner(httpx.AsyncBaseTransport):
+                async def handle_async_request(self, request):
+                    calls['n'] += 1
+                    if calls['n'] <= 2:
+                        raise httpx.ConnectError('tls reset')
+                    return httpx.Response(200, json={'ok': True}, request=request)
+
+            tr = BackoffTransport(FlakyInner(), max_concurrent=1, max_retries=3, base_delay=0.01,
+                                  sleep=lambda d: asyncio.sleep(0), lock_dir=tempfile.mkdtemp())
+            async with httpx.AsyncClient(transport=tr) as c:
+                r = await c.get('https://x.test/v1/chat/completions')
+            return r.status_code, calls['n'], tr.retries
+
+        self.assertEqual(run(go()), (200, 3, 2))
+
+    def test_raises_transport_error_after_max_retries(self):
+        async def go():
+            class DeadInner(httpx.AsyncBaseTransport):
+                async def handle_async_request(self, request):
+                    raise httpx.ConnectError('tls reset')
+
+            tr = BackoffTransport(DeadInner(), max_concurrent=1, max_retries=2, base_delay=0.01,
+                                  sleep=lambda d: asyncio.sleep(0), lock_dir=tempfile.mkdtemp())
+            async with httpx.AsyncClient(transport=tr) as c:
+                await c.get('https://x.test/v1/chat/completions')
+
+        with self.assertRaises(httpx.ConnectError):
+            run(go())
+
 
 if __name__ == '__main__':
     unittest.main()

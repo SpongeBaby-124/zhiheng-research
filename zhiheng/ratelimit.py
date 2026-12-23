@@ -108,7 +108,7 @@ class BackoffTransport(httpx.AsyncBaseTransport):
         self.retries = 0
 
     def _delay(self, resp, attempt: int) -> float:
-        ra = resp.headers.get('retry-after')
+        ra = resp.headers.get('retry-after') if resp is not None else None
         if ra:
             try:
                 return min(self.max_delay, float(ra))
@@ -120,10 +120,23 @@ class BackoffTransport(httpx.AsyncBaseTransport):
         attempt = 0
         while True:
             token = await self.slots.acquire()
+            err = None
+            resp = None
             try:
                 resp = await self.inner.handle_async_request(request)
+            except (httpx.TransportError, OSError) as exc:
+                err = exc
             finally:
+                # 无论成功还是传输层异常，必须先释放并发槽位再退避等待
                 self.slots.release(token)
+            if err is not None:
+                if attempt >= self.max_retries:
+                    raise err
+                delay = self._delay(None, attempt)
+                attempt += 1
+                self.retries += 1
+                await self._sleep(delay)
+                continue
             if resp.status_code in RETRY_STATUS and attempt < self.max_retries:
                 await resp.aread()
                 await resp.aclose()
