@@ -123,7 +123,7 @@ def summarize(rows):
 
 
 async def main_async(a):
-    items = [json.loads(l) for l in (ROOT / a.items).read_text().splitlines() if l.strip()]
+    items = [json.loads(l) for l in (ROOT / a.items).read_text(encoding='utf-8').splitlines() if l.strip()]
     if a.limit:
         items = items[:a.limit]
     if a.planner == 'policy':
@@ -137,7 +137,7 @@ async def main_async(a):
         name = a.model
     rows = await run(items, planner)
     out = dict(planner=name, summary=summarize(rows), rows=rows)
-    Path(a.out).write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    Path(a.out).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding='utf-8')
     print(json.dumps(out['summary'], ensure_ascii=False, indent=1))
     bad = [r for r in rows if not r['passed']]
     for r in bad[:10]:

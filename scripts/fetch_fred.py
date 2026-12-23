@@ -38,7 +38,7 @@ def main():
     for k, s in SERIES.items():
         res[k] = get(s, a.start, a.end)
         print(k, s, len(res[k]), min(res[k]) if res[k] else None, max(res[k]) if res[k] else None, flush=True)
-    Path(a.out).write_text(json.dumps(res))
+    Path(a.out).write_text(json.dumps(res), encoding='utf-8')
     print('DONE', a.out)
 
 

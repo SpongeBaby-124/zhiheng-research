@@ -32,7 +32,7 @@ def fetch_symbol(sym, start_ms, out):
     p = out / f'klines-{sym}.json'
     if p.exists():
         try:
-            if len(json.loads(p.read_text())['rows']) > 100:
+            if len(json.loads(p.read_text(encoding='utf-8'))['rows']) > 100:
                 return sym, 0, 'skip'
         except Exception:
             pass
@@ -49,7 +49,7 @@ def fetch_symbol(sym, start_ms, out):
         time.sleep(0.15)
     if not rows:
         return sym, 0, 'empty'
-    json.dump(dict(symbol=sym, rows=rows), p.open('w'))
+    json.dump(dict(symbol=sym, rows=rows), p.open('w', encoding='utf-8'))
     return sym, len(rows), 'ok'
 
 
@@ -60,7 +60,7 @@ def main():
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     syms = universe()
-    json.dump(syms, (out / 'universe.json').open('w'))
+    json.dump(syms, (out / 'universe.json').open('w', encoding='utf-8'))
     start_ms = int(datetime.strptime(a.start, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp() * 1000)
     print('universe', len(syms), '->', out, flush=True)
     ok = fail = 0; t0 = time.time()

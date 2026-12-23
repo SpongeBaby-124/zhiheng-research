@@ -12,7 +12,7 @@ def load(d):
     out = {}
     for p in sorted(Path(d).glob('klines-*.json')):
         try:
-            rows = json.loads(p.read_text())['rows']
+            rows = json.loads(p.read_text(encoding='utf-8'))['rows']
         except Exception:
             continue
         sym = p.name[len('klines-'):-len('.json')]
@@ -26,10 +26,18 @@ def load(d):
 
 def spearman(x, y):
     def rank(v):
+        # 并列值取平均秩（与 evaluate_real_data._spearman 一致），避免并列时按列表顺序随意排名
         order = sorted(range(len(v)), key=lambda i: v[i])
         r = [0.0] * len(v)
-        for k, i in enumerate(order):
-            r[i] = k
+        i = 0
+        while i < len(order):
+            j = i
+            while j + 1 < len(order) and v[order[j + 1]] == v[order[i]]:
+                j += 1
+            avg = (i + j) / 2 + 1
+            for k in range(i, j + 1):
+                r[order[k]] = avg
+            i = j + 1
         return r
     rx, ry = rank(x), rank(y)
     n = len(x); mx = sum(rx) / n; my = sum(ry) / n
@@ -103,7 +111,8 @@ def main():
         if len(v) < 3:
             print(k, 'insufficient'); continue
         pos = sum(1 for x in v if x > 0) / len(v)
-        t = st.mean(v) / (st.pstdev(v) / math.sqrt(len(v)))
+        sd_v = st.stdev(v)
+        t = st.mean(v) / (sd_v / math.sqrt(len(v))) if sd_v else float("nan")
         print(f'{k:>8} {len(v):>6} {st.mean(v):>8.3f} {t:>6.2f} {pos*100:>5.1f}% {100*st.mean(quint[k]):>9.2f}%')
     print('\n-- 按季度 meanIC（稳定性）--')
     for k in names:

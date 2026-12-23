@@ -48,7 +48,7 @@ def load_closes(symbols):
         p = EVAL / f'klines-{sym}.json'
         if not p.exists():
             continue
-        rows = json.loads(p.read_text())['rows']
+        rows = json.loads(p.read_text(encoding='utf-8'))['rows']
         closes[sym] = {int(r[0]) // 86400000: r[4] for r in rows}
     return closes
 
@@ -79,7 +79,7 @@ def expected(mandate, facts, tick):
 
 
 def build():
-    cfg = json.loads((ROOT / 'configs' / 'binance-spot-7d.json').read_text())
+    cfg = json.loads((ROOT / 'configs' / 'binance-spot-7d.json').read_text(encoding='utf-8'))
     symbols = cfg['universe']
     closes = load_closes(symbols)
     items = []
@@ -119,7 +119,7 @@ def build():
             fs = [stale if f['subject'] == universe[2] else f for f in facts]
             items.append(item('s1_stale', fs, 'one fact expired at tick'))
     OUT.mkdir(parents=True, exist_ok=True)
-    with (OUT / 'items.jsonl').open('w') as fh:
+    with (OUT / 'items.jsonl').open('w', encoding='utf-8') as fh:
         for it in items:
             fh.write(json.dumps(it, ensure_ascii=False) + '\n')
     stages = {}
@@ -131,7 +131,7 @@ def build():
                     contract=dict(stage_item='mandate + facts + tick -> planner Decision',
                                   expected='computed by engine context.compare on the same ledger view'),
                     files=dict(items='items.jsonl'))
-    (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=1, ensure_ascii=False))
+    (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding='utf-8')
     print(json.dumps(manifest, indent=1, ensure_ascii=False))
     return items
 

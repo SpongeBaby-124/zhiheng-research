@@ -21,6 +21,15 @@ BLIND_FROM = '2025-06-01'
 STRICT_FROM = '2026-07-01'  # after the latest stated model knowledge cutoff (2026-06)
 
 
+def switch_cost(prev_pos, cur_pos, fee=FEE):
+    """换仓费用：空仓(None/CASH/无效选股) <-> 持币只发生单边交易，币 A -> 币 B 才是双边。"""
+    if prev_pos == cur_pos:
+        return 0.0
+    if prev_pos is None or cur_pos is None:
+        return fee
+    return 2 * fee
+
+
 def load_jsonl(p):
     return [json.loads(l) for l in Path(p).read_text(encoding='utf-8').splitlines() if l.strip()]
 
@@ -38,7 +47,7 @@ def series_metrics(rows):
         mdd = min(mdd, eq / peak - 1)
     n = len(rets)
     mean = sum(rets) / n
-    sd = st.pstdev(rets) if n > 1 else 0.0
+    sd = st.stdev(rets) if n > 1 else 0.0
     total = eq - 1
     return dict(weeks=n, total=round(total, 4),
                 cagr=round((1 + total) ** (52 / n) - 1, 4) if total > -1 else -1.0,
@@ -73,8 +82,9 @@ def run_strategy(labels, pick_fn):
             excess = (fwd[pick] - sum(vals) / len(vals)) / 100
         else:
             raw = 0.0; cash = True; hit = False; excess = 0.0
-        cost = 0.0 if prev == pick else (FEE if prev is None else 2 * FEE)
-        prev = pick
+        cur_pos = None if cash else pick
+        cost = switch_cost(prev, cur_pos)
+        prev = cur_pos
         rows.append(dict(date=lb['id'], pick=pick, ret=raw - cost, hit=hit, excess=excess, cash=cash, valid=valid))
     return rows
 
@@ -112,11 +122,21 @@ def main():
         if name == 'rule_bottom1_7d':
             return run_strategy(labels, lambda lb: lb['bottom1_by_ret7d'])
         if name == 'equal_weight':
-            rows, prev = [], None
+            # 等权基线同样要付费：每周按期末漂移权重再平衡到新池等权，换手费 = FEE * sum|Δw|（首周即建仓单边费）
+            rows, prev_w = [], {}
             for lb in labels:
-                vals = [v for v in lb['fwd7'].values() if v is not None]
-                rows.append(dict(date=lb['id'], pick='EW', ret=sum(vals) / len(vals) / 100, hit=True,
+                fwd = {k: v for k, v in lb['fwd7'].items() if v is not None}
+                if not fwd:
+                    continue
+                n_ew = len(fwd)
+                w_new = {k: 1.0 / n_ew for k in fwd}
+                cost = FEE * sum(abs(w_new.get(k, 0.0) - prev_w.get(k, 0.0)) for k in set(w_new) | set(prev_w))
+                gross = sum(fwd.values()) / n_ew / 100
+                rows.append(dict(date=lb['id'], pick='EW', ret=gross - cost, hit=True,
                                  excess=0.0, cash=False, valid=True))
+                grown = {k: w_new[k] * (1 + fwd[k] / 100) for k in fwd}
+                tot = sum(grown.values())
+                prev_w = {k: v / tot for k, v in grown.items()} if tot > 0 else {}
             return rows
         if name == 'btc_hold':
             return run_strategy(labels, lambda lb: 'BTCUSDT')
@@ -149,8 +169,9 @@ def main():
                 excess = (fwd[pick] - sum(vals) / len(vals)) / 100; cash = False
             else:
                 raw = 0.0; hit = False; excess = 0.0; cash = True
-            cost = 0.0 if prev == pick else (FEE if prev is None else 2 * FEE)
-            prev = pick
+            cur_pos = None if cash else pick
+            cost = switch_cost(prev, cur_pos)
+            prev = cur_pos
             rows.append(dict(date=lb['id'], pick=pick, ret=raw - cost, hit=hit, excess=excess, cash=cash, valid=valid))
         stats = {w: series_metrics(split_rows(rows, w)) for w in ('all', 'blind', 'open_book', 'strict')}
         confs = [r['confidence'] for r in picks.values() if r.get('confidence') is not None]

@@ -24,6 +24,15 @@ BLIND_FROM = '2025-06-01'
 STRICT_FROM = '2026-07-01'
 
 
+def switch_cost(prev_pos, cur_pos, fee=FEE):
+    """换仓费用：空仓(None/CASH/无效选股) <-> 持币只发生单边交易，币 A -> 币 B 才是双边。"""
+    if prev_pos == cur_pos:
+        return 0.0
+    if prev_pos is None or cur_pos is None:
+        return fee
+    return 2 * fee
+
+
 def load_jsonl(p):
     return [json.loads(l) for l in Path(p).read_text(encoding='utf-8').splitlines() if l.strip()]
 
@@ -55,8 +64,9 @@ def weekly_rows(picks, labels):
             excess = (fwd[pick] - sum(vals) / len(vals)) / 100
         else:
             raw, cash, hit, excess = 0.0, True, False, 0.0
-        cost = 0.0 if prev == pick else (FEE if prev is None else 2 * FEE)
-        prev = pick
+        cur_pos = None if cash else pick
+        cost = switch_cost(prev, cur_pos)
+        prev = cur_pos
         rows.append(dict(date=lb['id'], pick=pick, ret=raw - cost, hit=hit, excess=excess, cash=cash))
     return rows
 
@@ -74,7 +84,7 @@ def metrics(rows):
         mdd = min(mdd, eq / peak - 1)
     n = len(rets)
     mean = sum(rets) / n
-    sd = st.pstdev(rets) if n > 1 else 0.0
+    sd = st.stdev(rets) if n > 1 else 0.0
     total = eq - 1
     ex = [r['excess'] for r in rows]
     return dict(weeks=n, total=round(total, 4), sharpe=round(mean / sd * math.sqrt(52), 2) if sd else None,

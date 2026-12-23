@@ -20,7 +20,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from zhiheng.llm import BASE_URL, api_key  # noqa: E402
+from zhiheng.llm import BASE_URL, api_key, make_client  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / 'bench'
@@ -65,20 +65,25 @@ def parse_decision(text):
 PARAMS = {}
 
 
-def _params(model):
-    if model not in PARAMS:
-        PARAMS[model] = dict(max_tokens=2500, reasoning_effort='low', temperature=0)
-        if model == 'minimax-m3':
-            # reasoning 会把 2500 吃光、拿不到 JSON，单独给更大预算
-            PARAMS[model]['max_tokens'] = 6000
-    return dict(PARAMS[model])
+async def _get_params(model, params_lock=None):
+    async def _init():
+        if model not in PARAMS:
+            PARAMS[model] = dict(max_tokens=2500, reasoning_effort='low', temperature=0)
+            if model == 'minimax-m3':
+                # reasoning 会把 2500 吃光、拿不到 JSON，单独给更大预算
+                PARAMS[model]['max_tokens'] = 6000
+        return dict(PARAMS[model])
+    if params_lock is not None:
+        async with params_lock:
+            return await _init()
+    return await _init()
 
 
-async def call_model(client, model, item, timeout, retries, api_model=None):
+async def call_model(client, model, item, timeout, retries, api_model=None, params_lock=None):
     last_err = None
     for attempt in range(retries):
         t0 = time.monotonic()
-        params = _params(model)
+        params = await _get_params(model, params_lock)
         try:
             resp = await asyncio.wait_for(
                 client.chat.completions.create(
@@ -89,7 +94,11 @@ async def call_model(client, model, item, timeout, retries, api_model=None):
             content = msg.content or ''
             if resp.choices[0].finish_reason == 'length' and len(content) < 10:
                 # reasoning ate the budget: retry once with more room
-                PARAMS[model]['max_tokens'] = 6000
+                if params_lock is not None:
+                    async with params_lock:
+                        PARAMS[model]['max_tokens'] = 6000
+                else:
+                    PARAMS[model]['max_tokens'] = 6000
                 raise RuntimeError('finish_reason=length; retrying with larger max_tokens')
             usage = resp.usage
             pick, conf, reason = parse_decision(content)
@@ -104,11 +113,17 @@ async def call_model(client, model, item, timeout, retries, api_model=None):
             msg = str(exc)
             # Some models reject reasoning_effort/temperature: drop the offending key and retry.
             if any(k in msg for k in ('reasoning_effort', 'temperature')) and len(params) > 1:
-                bad = [k for k in ('reasoning_effort', 'temperature') if k in msg and k in PARAMS[model]]
-                if not bad:
-                    bad = ['reasoning_effort'] if 'reasoning_effort' in PARAMS[model] else ['temperature']
-                for k in bad:
-                    PARAMS[model].pop(k, None)
+                async def _drop():
+                    bad = [k for k in ('reasoning_effort', 'temperature') if k in msg and k in PARAMS[model]]
+                    if not bad:
+                        bad = ['reasoning_effort'] if 'reasoning_effort' in PARAMS[model] else ['temperature']
+                    for k in bad:
+                        PARAMS[model].pop(k, None)
+                if params_lock is not None:
+                    async with params_lock:
+                        await _drop()
+                else:
+                    await _drop()
                 continue
             last_err = f'{type(exc).__name__}: {msg[:300]}'
             await asyncio.sleep(min(20, 2 * (attempt + 1) ** 2))
@@ -129,7 +144,6 @@ async def main():
     ap.add_argument('--base-url', default=BASE_URL)
     a = ap.parse_args()
 
-    from openai import AsyncOpenAI
     items = [json.loads(l) for l in Path(a.items).read_text(encoding='utf-8').splitlines() if l.strip()]
     if a.split != 'all':
         items = [x for x in items if x['split'] == a.split]
@@ -158,16 +172,19 @@ async def main():
     hdr = {'User-Agent': 'zhiheng-bench/0.1'}
     if 'opencode' in a.base_url:
         hdr['x-opencode-session'] = str(uuid.uuid4())
-    clients = {m: AsyncOpenAI(base_url=a.base_url, api_key=key, default_headers=dict(hdr)) for m in models}
+    # 走 zhiheng.llm.make_client：自带跨进程并发上限和 429/5xx 退避，避免默认并发直接打爆限流
+    clients = {m: make_client(a.base_url, key, dict(hdr)) for m in models}
     sem = asyncio.Semaphore(a.concurrency)
     lock = asyncio.Lock()
+    params_lock = asyncio.Lock()   # 在当前事件循环内创建，避免跨事件循环绑定
     completed = 0
     failed = 0
     t0 = time.monotonic()
 
     async def run_one(model, item):
         async with sem:
-            res = await call_model(clients[model], model, item, a.timeout, a.retries, api_model=remote.get(model, model))
+            res = await call_model(clients[model], model, item, a.timeout, a.retries,
+                                   api_model=remote.get(model, model), params_lock=params_lock)
         async with lock:
             with out_path.open('a', encoding='utf-8') as f:
                 f.write(json.dumps(res, ensure_ascii=False) + '\n')

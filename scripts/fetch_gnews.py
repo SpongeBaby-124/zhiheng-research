@@ -32,10 +32,10 @@ def main():
     out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
     seen = set()
     if out.exists():
-        for l in out.read_text().splitlines():
+        for l in out.read_text(encoding='utf-8').splitlines():
             try: seen.add(json.loads(l)["title"].lower()[:80] + json.loads(l)["date"])
             except Exception: pass
-    f = out.open("a")
+    f = out.open("a", encoding="utf-8")
     n_new = 0; wk = start; i = 0
     while wk < end:
         nxt = min(wk + timedelta(days=7), end)

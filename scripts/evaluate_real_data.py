@@ -1,6 +1,6 @@
 """Real-data evaluation of zhiheng (M2/M3 + decision quality).
 
-Inputs: daily Binance klines cached under ~/ops/zhiheng/data/eval/klines-<SYMBOL>.json
+Inputs: daily Binance klines under --eval-dir (default $CHUMEN_DATA/eval or ../data/eval).
 (public read-only, one file per symbol, rows as returned by /api/v3/klines).
 
 What it does:
@@ -22,6 +22,7 @@ import asyncio
 from decimal import Decimal
 import json
 import math
+import os
 from pathlib import Path
 import statistics as st
 import time
@@ -362,13 +363,29 @@ def _stats(returns, freq=365):
         peak = max(peak, eq)
         max_dd = min(max_dd, eq / peak - 1)
     mean = sum(returns) / len(returns)
-    sd = st.pstdev(returns) if len(returns) > 1 else 0.0
+    sd = st.stdev(returns) if len(returns) > 1 else 0.0
     years = len(returns) / freq
     total = eq - 1
     return dict(days=len(returns), total=round(total, 4),
                 cagr=round((1 + total) ** (1 / years) - 1, 4) if years > 0 else None,
                 vol=round(sd * math.sqrt(freq), 4), sharpe=round(mean / sd * math.sqrt(freq), 2) if sd else None,
                 max_drawdown=round(max_dd, 4), win_rate=round(sum(1 for r in returns if r > 0) / len(returns), 3))
+
+
+def tstat_hac(xs, max_lag):
+    """Newey-West(Bartlett 核) 的 t 值：重叠 7 日窗口的样本自相关很强，朴素 t 会被放大约 sqrt(7) 倍。"""
+    n = len(xs)
+    if n < 3:
+        return None
+    m = sum(xs) / n
+    dev = [x - m for x in xs]
+    var = sum(d * d for d in dev) / n
+    for lag in range(1, min(max_lag, n - 1) + 1):
+        w = 1 - lag / (max_lag + 1)
+        var += 2 * w * sum(dev[i] * dev[i - lag] for i in range(lag, n)) / n
+    if var <= 0:
+        return None
+    return round(m / math.sqrt(var / n), 2)
 
 
 def backtest(data, window=7, fee=0.001):
@@ -439,10 +456,23 @@ def backtest(data, window=7, fee=0.001):
 
     # equal weight & BTC (same conservative entry days)
     rets_eq, rets_btc = [], []
-    for e in trade_days:
-        rs = [fwd(s, e, 1) for s in data if e in idx[s] and fwd(s, e, 1) is not None]
-        if rs:
-            rets_eq.append(sum(rs) / len(rs))
+    held_eq = {}
+    for ti, e in enumerate(trade_days):
+        # 等权基线：每周再平衡到等权，期间权重随涨跌漂移，并按真实换手扣费（与策略同一费率口径）
+        avail = [s for s in data if e in idx[s] and fwd(s, e, 1) is not None]
+        if avail:
+            if ti % 7 == 0 or not held_eq:
+                w_new = {s: 1.0 / len(avail) for s in avail}
+                cost = fee * sum(abs(w_new.get(s, 0.0) - held_eq.get(s, 0.0)) for s in set(w_new) | set(held_eq))
+                held_eq = w_new
+            else:
+                cost = 0.0
+            r_by = {s: (fwd(s, e, 1) if e in idx[s] else None) for s in held_eq}
+            gross = sum(w * r_by[s] for s, w in held_eq.items() if r_by[s] is not None)
+            grown = {s: w * (1 + (r_by[s] if r_by[s] is not None else 0.0)) for s, w in held_eq.items()}
+            tot = sum(grown.values())
+            held_eq = {s: v / tot for s, v in grown.items()} if tot > 0 else {}
+            rets_eq.append(gross - cost)
         rb = fwd('BTCUSDT', e, 1) if 'BTCUSDT' in data and e in idx['BTCUSDT'] else None
         if rb is not None:
             rets_btc.append(rb)
@@ -476,20 +506,26 @@ def backtest(data, window=7, fee=0.001):
                 top1_daily=_stats(rets_daily), top1_daily_switches=switches_daily,
                 top1_weekly=_stats(rets_weekly), top1_weekly_switches=switches_weekly,
                 equal_weight=_stats(rets_eq), btc_hold=_stats(rets_btc),
-                rank_ic=dict(mean=round(sum(ics) / len(ics), 5), t=tstat(ics),
+                rank_ic=dict(mean=round(sum(ics) / len(ics), 5), t=tstat_hac(ics, window - 1),
+                             t_naive=tstat(ics), t_nonoverlap=tstat(ics[::window]),
                              positive_ratio=round(sum(1 for x in ics if x > 0) / len(ics), 3), n=len(ics)),
                 top1_forward7_excess=dict(mean_pct=round(100 * sum(excess7) / len(excess7), 3),
                                           hit_rate=round(sum(1 for x in excess7 if x > 0) / len(excess7), 3),
-                                          t=tstat(excess7), n=len(excess7)))
+                                          t=tstat_hac(excess7, window - 1), t_naive=tstat(excess7),
+                                          t_nonoverlap=tstat(excess7[::window]), n=len(excess7)))
 
 
 def main():
+    root = Path(__file__).resolve().parent.parent
+    default_eval = (Path(os.environ['CHUMEN_DATA']) / 'eval'
+                    if os.environ.get('CHUMEN_DATA') else root.parent / 'data' / 'eval')
     p = argparse.ArgumentParser()
-    p.add_argument('--eval-dir', default=str(Path.home() / 'ops/zhiheng/data/eval'))
-    p.add_argument('--out', default=str(Path.home() / 'ops/zhiheng/eval-report.json'))
+    p.add_argument('--eval-dir', default=str(default_eval))
+    p.add_argument('--config', default=str(root / 'configs' / 'binance-spot-7d.json'))
+    p.add_argument('--out', default=str(root / 'eval-report.json'))
     p.add_argument('--skip-replay', action='store_true')
     a = p.parse_args()
-    cfg = json.loads((Path.home() / 'ops/zhiheng/config.json').read_text())
+    cfg = json.loads(Path(a.config).read_text(encoding='utf-8'))
     data = load_closed(a.eval_dir)
     sources = ['binance-spot-public']
     t0 = time.time()

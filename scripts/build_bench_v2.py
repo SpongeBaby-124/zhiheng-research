@@ -111,7 +111,8 @@ def match_mentions(title, universe):
 def headlines_for(d, arts, universe, limit=12):
     lo = (d - timedelta(days=6)).isoformat()
     hi = d.isoformat()
-    cand = [a for a in arts if lo <= a['date'] <= hi]
+    # 按日期倒序：截断 limit 时优先保留离决策日最近的新闻
+    cand = sorted((a for a in arts if lo <= a['date'] <= hi), key=lambda a: a['date'], reverse=True)
     out, seen, per_dom = [], set(), {}
     for a in cand:
         key = a['title'].lower()[:90]
@@ -146,7 +147,7 @@ def load_ann():
 def ann_for(d, anns, universe, limit=8):
     lo = (d - timedelta(days=6)).isoformat()
     hi = d.isoformat()
-    picks = [a for a in anns if lo <= a['date'] <= hi]
+    picks = sorted((a for a in anns if lo <= a['date'] <= hi), key=lambda a: a['date'], reverse=True)
     out = []
     for a in picks[:limit]:
         ment = match_mentions(a['title'], universe)
@@ -361,7 +362,12 @@ def main():
     ip = OUT / 'items.jsonl'
     ip.write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in items), encoding='utf-8')
     lp = OUT / 'labels.jsonl'
-    lp.write_text((BENCH / 'labels.jsonl').read_text(encoding='utf-8'), encoding='utf-8')
+    src_labels = (BENCH / 'labels.jsonl').read_text(encoding='utf-8')
+    label_ids = [json.loads(x)['id'] for x in src_labels.splitlines() if x.strip()]
+    item_ids = [x['id'] for x in items]
+    if label_ids != item_ids:   # 标签与题目日期错位会让评分整体失真，宁可直接报错
+        raise ValueError(f'labels 与 items 的日期不一致: labels={len(label_ids)} items={len(item_ids)}')
+    lp.write_text(src_labels, encoding='utf-8')
     lengths = [len(x['prompt']) for x in items]
     withnews = sum(1 for x in items if x['news'])
     manifest = dict(

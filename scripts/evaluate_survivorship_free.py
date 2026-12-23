@@ -29,6 +29,7 @@ FEE = 0.001
 TOP_N = 15
 LOOKBACK_VOL = 30
 WINDOW = 7
+DELIST_LOSS = 0.5   # 持仓币在持有期内退市/停牌下架时的保守折价损失（不再按最后收盘价无损变现）
 
 
 def D(s):
@@ -68,38 +69,47 @@ def build_pit(data):
     return pit, activity
 
 
-def sim(daily_dates, data, weights_by_period, fee=FEE):
-    """weights_by_period: list of (entry_day, exit_day, weights dict). Daily returns."""
+def sim(daily_dates, data, weights_by_period, fee=FEE, delist_loss=DELIST_LOSS):
+    """weights_by_period: list of (entry_day, exit_day, weights dict). Daily returns.
+
+    持仓市值逐日随各币真实涨跌漂移（不再每天免费再平衡回静态权重）；调仓日按期末漂移权重与新目标权重的
+    真实换手扣费；持有期内退市的币一次性计提 delist_loss 折价损失，残值转为现金。
+    """
     rets, days_out = [], []
-    prev = {}
     delist_events = []
+    nav = 1.0
+    holdings = {}      # 币 -> 持仓市值（以初始净值为 1）
+    cash_val = 1.0
     for e, x, w in weights_by_period:
         if not (e in daily_dates and x in daily_dates):
             continue
-        turnover = 0.5 * sum(abs(w.get(s, 0.0) - prev.get(s, 0.0)) for s in set(w) | set(prev))
-        cost = (2 * fee * turnover) if prev else (fee * sum(w.values()))
+        nav_before = nav
+        w_old = {s: v / nav for s, v in holdings.items()} if nav > 0 else {}
+        cost_frac = fee * sum(abs(w.get(s, 0.0) - w_old.get(s, 0.0)) for s in set(w) | set(w_old))
+        nav_after_cost = nav * (1 - cost_frac)
+        holdings = {s: nav_after_cost * wt for s, wt in w.items() if wt > 0}
+        cash_val = nav_after_cost - sum(holdings.values())
         d = e
         first = True
         while d < x:
             nxt = d + timedelta(days=1)
-            r = 0.0
-            for sym, wt in w.items():
+            for sym in list(holdings):
                 s = data.get(sym)
                 if s and d.isoformat() in s['idx'] and nxt.isoformat() in s['idx']:
                     i = s['idx'][d.isoformat()]
-                    r += wt * (s['close'][i + 1] / s['close'][i] - 1)
-                elif wt > 0:
-                    # position frozen at last known close (delisted / suspended)
-                    pass
-            r -= cost if first else 0.0
-            rets.append(r); days_out.append(d.isoformat())
+                    holdings[sym] *= s['close'][i + 1] / s['close'][i]
+                elif not s or nxt.isoformat() > s['dates'][-1]:
+                    # 数据到此结束：视为退市，计提折价损失后变现为现金
+                    cash_val += holdings.pop(sym) * (1 - delist_loss)
+                    delist_events.append(dict(sym=sym, last_date=s['dates'][-1] if s else None,
+                                              period_start=e.isoformat(), loss=delist_loss))
+                # 其余缺数据情形（中间停牌）按持平处理
+            prev_nav = nav_before if first else nav
+            nav = sum(holdings.values()) + cash_val
+            rets.append(nav / prev_nav - 1 if prev_nav > 0 else 0.0)
+            days_out.append(d.isoformat())
             first = False
             d = nxt
-        for sym in w:
-            s = data.get(sym)
-            if not s or s['dates'][-1] < END.isoformat():
-                delist_events.append(dict(sym=sym, last_date=s['dates'][-1] if s else None, period_start=e.isoformat()))
-        prev = w
     return rets, days_out, delist_events
 
 
@@ -212,7 +222,8 @@ def main():
                     universe_rule='top15 by trailing 30d quote volume among USDT spot pairs with complete 30d history',
                     source='data.binance.vision monthly 1d klines (includes delisted pairs); months 2023-11..2026-11',
                     symbols_downloaded=len(data), symbols_active_2024_01=sum(1 for s in data if activity[s][0] <= '2024-01-31' and activity[s][1] >= '2024-01-01'),
-                    symbols_delisted_before_end=sum(1 for s in data if activity[s][1] < END.isoformat())),
+                    symbols_delisted_before_end=sum(1 for s in data if activity[s][1] < END.isoformat()),
+                    delist_loss=DELIST_LOSS),
         periods=len(periods_1),
         eligible=dict(min=min(elig_sizes), max=max(elig_sizes), mean=round(sum(elig_sizes)/len(elig_sizes), 1)),
         strategies=dict(

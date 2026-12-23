@@ -25,7 +25,7 @@ def main():
             continue
     out = dict(tvl=tvl, stablecoin=stb)
     p = ROOT / 'data/news/chain.json'
-    p.write_text(json.dumps(out))
+    p.write_text(json.dumps(out), encoding='utf-8')
     print('tvl', len(tvl), 'stablecoin', len(stb), '->', p)
 
 

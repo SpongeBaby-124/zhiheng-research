@@ -29,7 +29,7 @@ def main():
     out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
     seen = set()
     if out.exists():
-        for l in out.read_text().splitlines():
+        for l in out.read_text(encoding='utf-8').splitlines():
             try: seen.add(json.loads(l)['link'])
             except Exception: pass
     f = out.open('a', encoding='utf-8')
