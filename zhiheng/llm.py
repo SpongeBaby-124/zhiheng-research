@@ -1,6 +1,6 @@
-"""LLM planner / worker boundary (optional).
+"""M2 step 3: real-model planner acceptance (small, read-only, cost-capped).
 
-Uses an OpenAI-compatible endpoint. The planner only sees a JSON
+Uses the OpenAI-compatible OpenCode Go endpoint. The planner only sees a JSON
 projection and returns a structured Decision; the engine rejects anything outside
 the mandate. No model judgment is allowed to change numbers or the ranking.
 """
@@ -23,11 +23,33 @@ from .providers import PLANNER_INSTRUCTIONS
 
 BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
 DEFAULT_MODEL = 'deepseek-v4.1-flash'
+ENV_PATHS = [
+    os.path.expanduser('~/TencentDB-Agent-Memory/deploy/global-images/.env'),
+    os.path.expanduser('~/.hermes/.env'),
+]
+
+
+def make_client(base, api_key_value, headers):
+    """AsyncOpenAI client with cross-process concurrency cap + 429/5xx backoff."""
+    from openai import AsyncOpenAI
+    from .ratelimit import build_http_client
+    return AsyncOpenAI(base_url=base, api_key=api_key_value, default_headers=headers,
+                       max_retries=0, http_client=build_http_client())
+
+
 def api_key():
-    for var in ('ZHIHENG_API_KEY', 'OPENCODE_GO_API_KEY', 'OPENAI_API_KEY'):
+    for var in ('PROXY_UPSTREAM_API_KEY', 'OPENCODE_GO_API_KEY', 'OPENCODE_API_KEY'):
         val = (os.environ.get(var) or '').strip()
         if val:
             return val
+    for path in ENV_PATHS:
+        try:
+            for line in Path(path).read_text(encoding='utf-8').splitlines():
+                for var in ('PROXY_UPSTREAM_API_KEY=', 'OPENCODE_GO_API_KEY='):
+                    if line.startswith(var):
+                        return line.split('=', 1)[1].strip().strip('"').strip("'")
+        except OSError:
+            continue
     return ''
 
 
@@ -39,10 +61,10 @@ def make_agent(model_name=DEFAULT_MODEL, key=None, base_url=None, instructions=N
     import uuid
     # OpenCode Go requires a session id header for routing.
     base = base_url or os.environ.get('ZHIHENG_BASE_URL') or BASE_URL
-    hdrs = {'User-Agent': 'zhiheng-research/0.3'}
+    hdrs = {'User-Agent': 'hermes-zhiheng-research/0.2'}
     if 'opencode' in base:
         hdrs['x-opencode-session'] = str(uuid.uuid4())
-    client = AsyncOpenAI(base_url=base, api_key=key or api_key(), default_headers=hdrs)
+    client = make_client(base, key or api_key(), hdrs)
     provider = OpenAIProvider(openai_client=client)
     model = OpenAIChatModel(model_name, provider=provider)
     return Agent(model, output_type=Decision, instructions=instructions or PLANNER_INSTRUCTIONS)
@@ -153,10 +175,10 @@ def make_worker(model_name=DEFAULT_MODEL, key=None, base_url=None):
     from openai import AsyncOpenAI
     import uuid
     base = base_url or os.environ.get('ZHIHENG_BASE_URL') or BASE_URL
-    hdrs = {'User-Agent': 'zhiheng-research/0.3'}
+    hdrs = {'User-Agent': 'hermes-zhiheng-research/0.3'}
     if 'opencode' in base:
         hdrs['x-opencode-session'] = str(uuid.uuid4())
-    client = AsyncOpenAI(base_url=base, api_key=key or api_key(), default_headers=hdrs)
+    client = make_client(base, key or api_key(), hdrs)
     provider = OpenAIProvider(openai_client=client)
     model = OpenAIChatModel(model_name, provider=provider)
 

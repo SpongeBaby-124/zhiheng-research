@@ -1,7 +1,7 @@
 [project]
 name = "zhiheng-research"
-version = "0.4.0"
-description = "知衡 · an evidence-driven, point-in-time investment research engine"
+version = "0.3.0"
+description = "Local-first, evidence-driven investment research scheduler"
 requires-python = ">=3.11"
 dependencies = []
 
@@ -18,6 +18,3 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["zhiheng*"]
-
-[tool.setuptools.package-data]
-zhiheng = ["prompts/*.txt"]

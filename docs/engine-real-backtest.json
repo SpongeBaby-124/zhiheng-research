@@ -1,0 +1,146 @@
+{
+ "universe": [
+  "BTCUSDT",
+  "ETHUSDT",
+  "SOLUSDT",
+  "XRPUSDT",
+  "BNBUSDT",
+  "DOGEUSDT",
+  "ADAUSDT",
+  "LINKUSDT",
+  "AVAXUSDT",
+  "LTCUSDT",
+  "TRXUSDT",
+  "NEARUSDT",
+  "HYPEUSDT",
+  "SUIUSDT",
+  "ZECUSDT"
+ ],
+ "days": 1074,
+ "range": [
+  19730,
+  20803
+ ],
+ "fee_per_side": 0.001,
+ "window_days": 7,
+ "engine_weekly": {
+  "total": 9.9655,
+  "cagr": 1.2583,
+  "vol": 1.1438,
+  "sharpe": 1.25,
+  "mdd": -0.7248,
+  "switches": 124,
+  "fee_pct": 24.8
+ },
+ "engine_daily": {
+  "total": 2.3086,
+  "cagr": 0.5023,
+  "vol": 1.195,
+  "sharpe": 0.91,
+  "mdd": -0.7979,
+  "switches": 359,
+  "fee_pct": 71.8
+ },
+ "btc_hold": {
+  "total": -0.062,
+  "cagr": -0.0216,
+  "vol": 0.4814,
+  "sharpe": 0.2,
+  "mdd": -0.6544
+ },
+ "equal_weight": {
+  "total": 0.3281,
+  "cagr": 0.1013,
+  "vol": 0.6334,
+  "sharpe": 0.47,
+  "mdd": -0.5945
+ },
+ "blind_weekly": {
+  "total": 1.2172,
+  "cagr": 0.6757,
+  "vol": 1.1615,
+  "sharpe": 0.97,
+  "mdd": -0.7208,
+  "switches": 66,
+  "fee_pct": 13.2
+ },
+ "blind_daily": {
+  "total": 0.433,
+  "cagr": 0.2627,
+  "vol": 1.2459,
+  "sharpe": 0.76,
+  "mdd": -0.7277,
+  "switches": 190,
+  "fee_pct": 38.0
+ },
+ "blind_btc": {
+  "total": -0.5831,
+  "cagr": -0.4329,
+  "vol": 0.4458,
+  "sharpe": -1.05,
+  "mdd": -0.6544
+ },
+ "blind_ew": {
+  "total": -0.3774,
+  "cagr": -0.2645,
+  "vol": 0.5983,
+  "sharpe": -0.21,
+  "mdd": -0.5945
+ },
+ "weekly_d1": {
+  "total": 16.962,
+  "cagr": 1.6861,
+  "sharpe": 1.24,
+  "mdd": -0.8236,
+  "switches": 123,
+  "weeks": 152
+ },
+ "weekly_d1_no_zec": {
+  "total": 3.1798,
+  "cagr": 0.6312,
+  "sharpe": 0.92,
+  "mdd": -0.8188,
+  "switches": 126,
+  "weeks": 152
+ },
+ "weekly_d1_blind": {
+  "total": 3.0382,
+  "cagr": 1.5061,
+  "sharpe": 1.16,
+  "mdd": -0.8236,
+  "switches": 60,
+  "weeks": 79
+ },
+ "weekly_d1_blind_no_zec": {
+  "total": -0.0343,
+  "cagr": -0.0227,
+  "sharpe": 0.34,
+  "mdd": -0.6948,
+  "switches": 64,
+  "weeks": 79
+ },
+ "weekly_d1_2024": {
+  "total": 7.8345,
+  "cagr": 8.2201,
+  "sharpe": 2.23,
+  "mdd": -0.5392,
+  "switches": 42,
+  "weeks": 51
+ },
+ "weekly_d1_2025": {
+  "total": 1.8949,
+  "cagr": 1.8375,
+  "sharpe": 1.21,
+  "mdd": -0.6189,
+  "switches": 43,
+  "weeks": 53
+ },
+ "weekly_d1_2026": {
+  "total": -0.2962,
+  "cagr": -0.3165,
+  "sharpe": 0.06,
+  "mdd": -0.6192,
+  "switches": 38,
+  "weeks": 48
+ }
+}

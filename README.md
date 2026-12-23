@@ -1,77 +1,60 @@
-# 知衡 · 自主投研引擎（核心）
+# 知衡 · 自主投研 Agent
 
-**一句话：给一个长期研究目标，而不是给一个标的。** 知衡把当前时点可知的材料冻结成事实快照，让 agent 在授权范围内发现候选、主动开研究工单，再输出**目标组合权重 + 理由 + 复核条件**；下次唤醒时说明「因为哪条事实变化，改了什么」或「为什么不该动」。
+**项目代号：** `zhiheng-research`　｜　**阶段：** 已实现离线研究编排内核 v0.2（未接真实行情）　｜　**首个市场适配：** 币安
 
-> 研究原型，不是投资顾问系统。完整模拟市场回测（匿名币/伪造币/合成新闻、全 AI 决策）见姊妹项目 **楚门的股市**：<https://github.com/xiaoxi-kobo/chumen-stock-market>。
+**一句话简介：给出研究目标，不必先给标的。知衡在授权范围内发现候选，以当时可知的事实比较方案，并在依据变化时重新判断。**
 
-## 它解决什么
+“知”是区分此刻知道什么、还不知道什么；“衡”是用同一把尺比较候选，包括继续维持原方案。知衡不是币安专用项目。币安是它第一次面向真实市场的应用；未来接入 A 股、港股、美股或其他资产时，改变的是数据适配和委托范围，不是这套研究方法。
 
-一份昨天的研报回答不了今天的问题：新披露更正后，**它触及了哪项判断？B 是否已超过 A？之前没入围的 C 有没有变强？** 知衡围绕「可复核」设计：
+## 制作背景：为什么不能止于一份研报
 
-- **事实有出处、有有效期**：每条 Fact 带 `subject / metric / value / source / ref / available_at / expires`，过期即失效（`engine.py`、`context.py`、`contracts.py`）。
-- **候选从全授权范围里找**：不只复核已选中的，也允许新候选挑战当前选择；比较规则冻结在 mandate 里。
-- **两种动作**：`work`（开研究工单，让 worker 自己找证据）/ `publish`（给出目标权重）；另有引擎级 `wait` 语义 = 保持实际持仓、不出新订单（`tests/test_engine.py::WaitSemanticsTests`）。
-- **记账即证据**：决策/事实/工单/成交全部落 JSONL 账本，可回放、可拒收（`ValueError` 即拒绝非法决策，不静默修补）。
+假设昨天研究后，A 比 B 更符合用户目标。今天 B 的一条关键披露被更正。昨天的结论在当时可能完全合理，但今天再把昨天的报告交给用户，就没有回答最重要的问题：**更正触及了哪项判断，B 是否已超过 A，还有没有之前没入围的 C？**
 
-## 目录
+出于这个需求，知衡不从“为指定标的写报告”出发，而从长期研究委托出发。将每轮材料冻结为事实快照，保留判断所依赖的证据；把调查和比较放进一个有约束的流程；新信息到来时，既复核原方案，也给新候选以挑战它的机会。
 
-```
-zhiheng/
-  contracts.py    Fact / Decision / Target / Ticket 数据契约
-  engine.py       决策状态机：ingest → run → 校验 → 落账
-  ledger.py       只追加 + 事务的 JSONL 账本
-  context.py      live facts / 上下文构建
-  planner.py      规则 planner（仅作对照；主实验用 AI planner）
-  runner.py       数据源 -> Fact 适配、配置加载
-  research.py     研究编排
-  executor.py     工单执行
-  llm.py          LLM planner / worker（pydantic-ai 可选依赖）
-  providers.py    提示词加载
-  prompts/        planner / worker 提示词（示例实验版本）
-  broker.py       目标权重 -> 订单（按授权约束）
-  runner.py / binance.py / model_budget.py 等
-scripts/          公开数据抓取脚本（Binance K 线 / Google News / Reddit / DefiLlama / FRED / Binance 公告）
-tests/            unittest（37 项：协议、账本、预算、wait 语义等）
-docs/            设计文档：engine-handoff、plan-target-portfolio、development-and-validation、survivorship-free-evaluation
-```
+## 项目目的与服务对象
 
-## 快速开始
+服务于这样一种用户：想指定研究方向、期限和禁区，但不想逐个选择资产、追每份披露、重复发起调查。项目要交付三个能被核验的结果：
 
-```bash
-pip install -e ".[model]"        # 仅用核心引擎不需要 model extra
-python -m unittest discover -s tests -v
-```
+1. **方案从哪里来。** 用户能看到候选覆盖范围、比较规则、当前优选、最强备选，以及不作调整是否更合理。
+2. **方案凭什么仍然成立。** 每条决定性判断能回溯到当时有效的数据。无法区分优劣时说明缺口，不用一个貌似精确的分数代替证据。
+3. **什么变化足以改判。** 每轮留下复核条件，下次清楚说明“因为哪条事实变化，调整了什么”，或“为什么没有调整”。
 
-用 AI planner 需要 OpenAI 兼容的模型 API；key **只**通过环境变量传入（例如 `OPENCODE_GO_API_KEY`），仓库里没有任何凭证。
+这里的“最优”是相对于用户的目标、约束、候选范围和知识时点而言。只有能证明覆盖全部可行方案时才称为模型下的最优；否则说明是已覆盖范围内最佳，或当前尚不能判断。不以未来收益作承诺。
 
-数据（可选，跑真实数据实验用）：
+## 产品如何工作
 
-```bash
-python scripts/fetch_binance_klines_all.py --start 2024-01-01   # -> data/eval/klines-<SYM>.json
-python scripts/fetch_gnews.py ...      # Google News（需自备查询词）
-python scripts/fetch_reddit.py ...     # Reddit 公开 JSON
-python scripts/fetch_fred.py           # 宏观序列
-python scripts/fetch_defillama.py      # TVL / 稳定币
-python scripts/fetch_binance_ann.py    # 交易所公告
+**接受委托 → 建立事实快照 → 扫描并比较候选 → 针对可能改变结果的缺口补证 → 保存本轮方案及复核条件。**
+
+事实被更正或过期时，只重算受影响的判断，再放回整个授权范围中比较。新候选出现时也能启动复核，不必等当前第一名先出错。有向图用来表达取证步骤和证据依赖，不要求使用图数据库。
+
+| 知衡自己掌握 | 可以自行实现，也可以接第三方 |
+|---|---|
+| 委托与权限、事实板及历史快照、候选比较与裁决、方案版本、唤醒条件 | **市场数据能力**：列出可研究对象、返回带来源和时间的观测。**研究能力**：针对问题给出主张、证据、反证和缺口。 |
+
+核心不提供交易账户、下单、模拟成交或模拟/实盘模式。接入环境由外部决定。历史回放用于验证“当时知道什么，为什么如此判断”，不是建设模拟交易系统。
+
+## 首版交付与边界
+
+| 里程碑 | 要证明的事 |
+|---|---|
+| M1 · 通用核心 | 没有币安连接、网络或模型密钥也能用离线事实完成比较、证据失效和旧结论回放。 |
+| M2 · 首次真实应用 | 接入币安公开只读现货数据，在明确范围和截止时点下交付可独立复算的结果。币安特有字段留在适配器内。 |
+| M3 · 持续复核 | 新事实、新候选或有效期到达都能触发复核；重复消息不反复改方案；增量更新结果与同快照全量重算一致。 |
+
+**v0.3 工程状态：** 已交付可运行的单决策者/并行金融研究工作者引擎、SQLite 事实和任务日志、有限集合比较器、压缩上下文与可选模型适配层。在 v0.2 内核之上补齐了币安公开只读现货适配器、可复算 raw 落盘、证据核验研究实现、确定性生产规划器、`zh` CLI 与每日复核 runner；LLM 规划器完成小批量只读验收。核心仍不包含交易账户/下单。详见[实施与验收报告](docs/m2-m3-report.md)。以上里程碑为产品目标，不代表全部通过。
+
+**先运行**（在本项目目录下，Python 3.11+，macOS/Linux）：
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m zhiheng.demo demo
 ```
 
-> 数据抓取脚本只使用公开端点；请自行遵守目标站点的使用条款与频率限制。注意交易所「当前交易对」列表天然不含已退市币，做严谨回测时需补 history（见 `docs/survivorship-free-evaluation.md`）。
+**给下一位开发 AI：** [引擎交接与技术选型](docs/engine-handoff.md) 是当前工程入口，含模块图、权限/传输边界、复跑命令与下一步；[开发验收规范](docs/development-and-validation.md) 保留完整产品目标。
 
-## 关键设计约束
+## 从这里开始
 
-1. **禁止开卷**：考 AI 决策只能用「当时可知」的数据（`available_ms <= tick`）；`docs/development-and-validation.md` 里有污染控制与时间切分讨论。
-2. **不要用提示词修协议**：`wait` 是引擎语义，不是「重新发布昨天权重」；单测直接断言「价格变了 + AI 维持实际持仓 → 0 新订单」。
-3. **动作只给权重，不给数量**：`Decision.target` 是 0..1 的目标组合权重（和 ≤ 1，余额为现金；空列表 = 有意清仓），订单由执行层按持仓快照计算。
-4. **理由必须可证伪**：`why_better` 说明相对现仓最重要的变化；`rejudge_if` 写下一个可观察的改判条件。
-5. **不因权限跳过验证**：非法决策拒收并留 `DIAGNOSTIC`，不吞掉。
-
-## 已知边界
-
-- 数据适配以加密现货为主（首个市场），但引擎本身与资产类别无关；换市场改数据适配和 mandate。
-- 账本 `view()` 在大历史下接近 O(n^2.2)，超长回测需要分片。
-- LLM 层依赖 `pydantic-ai-slim==2.81.0`（可选装）。
-- 本仓库只包含引擎与通用数据层；楚门的股市的实验脚本、场景、报告在另一个仓库。
-
-## License
-
-MIT + NO CLAUDE (MITNC-1.0) — MIT-style permissions, with Anthropic and its affiliates (Claude, Claude Code, ClaudeBot, etc.) excluded as Excluded Parties. See [LICENSE](LICENSE).
+- **产品与协作者：** 本首页是项目定位和范围的入口。
+- **实现 AI：** 阅读[开发与验收规范](docs/development-and-validation.md)第 1–6 节，再按第 8–9 节先交付 M1；不要从对接交易所开始。
+- **验证 AI：** 从同一规范第 7 节的人造数据、非加密资产离线验收和独立反例入手，再核对 M2 的真实只读响应。把“通用核心通过”和“币安适配通过”分开报告。

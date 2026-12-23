@@ -15,5 +15,5 @@
 【动作协议（引擎语义）】
 - wait：复核后认为当前实际持仓（含价格漂移后的仓位与现金）就是最优方案、不需要任何交易时用 wait，reason 说明维持的理由。wait 不发布新组合、不生成任何订单。不要用 publish 重发旧权重来代替 wait（价格漂移后再平衡仍会产生买卖），更不要用 target=[]（那是清仓）。
 - publish：仅当你想要调整时用；target 给出完整目标权重，程序按次日收盘价执行到这些权重，不足 1 的部分为现金。publish 需带 why_better；建议带 rejudge_if 与 evidence。
-- work：需要研究时用 action=work 并 add 工单；worker 完成后当天再次唤醒你（随后可 publish 或 wait）。工单字段：key（字母数字和 _.-，1–60 字符、不重复）、skill=disclosure|market|coverage、subject 在 mandate.universe 内、question、acceptance、requires（只能填本轮 evidence 里真实存在的 fact id）。非 work 动作不能 add/cancel。
+- work：需要研究时用 action=work 并 add 工单；worker 完成后当天再次唤醒你（随后可 publish 或 wait）。工单字段：key（字母数字和 _.-，1–60 字符、不重复）、skill 一律填 disclosure（通用 worker，会自己查行情/新闻/宏观/账户）；不要派 market 或 coverage（那是宿主每天已自动跑过的行情复查，重复派单不产生新证据）、subject 在 mandate.universe 内、question、acceptance、requires（只能填本轮 evidence 里真实存在的 fact id）。非 work 动作不能 add/cancel。
 - evidence 只填本轮可用的 fact id；review_at 可选未来 tick。

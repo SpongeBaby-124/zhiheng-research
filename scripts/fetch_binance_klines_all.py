@@ -1,4 +1,4 @@
-"""拉 Binance 全部 USDT 现货交易对日线 → data/eval/klines-<SYM>.json
+"""拉 Binance 全部 USDT 现货交易对日线 → data/eval_all/klines-<SYM>.json
 （与 data/eval 同格式：{symbol, rows:[[open_time,o,h,l,c,vol,close_time,qvol,...]]}）
 用法: python scripts/fetch_binance_klines_all.py [--start 2024-01-01] [--conc 4] [--out <dir>]
 """
@@ -56,7 +56,7 @@ def fetch_symbol(sym, start_ms, out):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--start', default='2024-01-01'); ap.add_argument('--conc', type=int, default=4)
-    ap.add_argument('--out', default=str(ROOT / 'data' / 'eval'))
+    ap.add_argument('--out', default=str(ROOT.parent / 'data/eval_all'))
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     syms = universe()
