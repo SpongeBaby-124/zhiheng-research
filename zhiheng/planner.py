@@ -19,14 +19,25 @@ class PolicyPlanner:
         ranking = ctx.get('ranking') or {}
         gaps = ranking.get('gaps') or {}
         jobs = ctx.get('jobs') or []
-        existing = {j['key'] for j in jobs}
+        job_by_key = {j['key']: j for j in jobs}
         pending = [j for j in jobs if j['state'] in ('queued', 'running', 'cancelling')]
+        active_subjects = {j.get('subject') for j in pending}
+        archived = bool(ctx.get('archived_jobs'))
+        tick_now = int(ctx.get('as_of', 0))
         add = []
         for subject, gap in sorted(gaps.items()):
             conflict = gap == 'conflict'
-            key = f"{'chk' if conflict else 'mkt'}-{subject}".replace('/', '_')[:60]
-            if key in existing:
+            base = f"{'chk' if conflict else 'mkt'}-{subject}".replace('/', '_')[:60]
+            prev = job_by_key.get(base)
+            if prev is None and not archived:
+                key = base
+            elif prev is not None and prev['state'] in ('queued', 'running', 'cancelling'):
                 continue
+            else:
+                # 旧工单已终态（或被归档看不到）：带上当前 tick 派新单，避免 key 永久冲突
+                key = f"{base[:48]}-t{tick_now}"
+                if key in job_by_key or subject in active_subjects:
+                    continue
             add.append(Ticket(
                 key, 'coverage' if conflict else 'market', subject,
                 f"补齐 {subject} 在最新快照中的可比较观测（缺口：{gap}）",

@@ -23,10 +23,8 @@ from .providers import PLANNER_INSTRUCTIONS
 
 BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
 DEFAULT_MODEL = 'deepseek-v4.1-flash'
-ENV_PATHS = [
-    os.path.expanduser('~/TencentDB-Agent-Memory/deploy/global-images/.env'),
-    os.path.expanduser('~/.hermes/.env'),
-]
+# 不再硬编码作者私有目录；仅当显式设置 ZHIHENG_ENV_FILE 时额外读取本地 env 文件
+ENV_PATHS: list[str] = [os.environ['ZHIHENG_ENV_FILE']] if os.environ.get('ZHIHENG_ENV_FILE') else []
 
 
 def make_client(base, api_key_value, headers):

@@ -15,10 +15,16 @@ ZHIHENG_RATE_LOCK_DIR (default /tmp/zhiheng-ratelimit).
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import os
 import random
+import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows 环境无 fcntl，回退到标准库 msvcrt 文件锁
+    fcntl = None
+    import msvcrt
 
 try:
     import httpx2 as httpx  # this venv ships openai 3.x on httpx2
@@ -28,7 +34,25 @@ except ImportError:  # pragma: no cover - older envs
     _HTTPX_NAME = 'httpx'
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
-DEFAULT_LOCK_DIR = '/tmp/zhiheng-ratelimit'
+DEFAULT_LOCK_DIR = str(Path(tempfile.gettempdir()) / 'zhiheng-ratelimit')
+
+
+def _lock_slot(fh) -> None:
+    """跨平台非阻塞排他锁。"""
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+
+
+def _unlock_slot(fh) -> None:
+    """跨平台解锁。"""
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    else:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -54,9 +78,9 @@ class CrossProcessSlots:
     async def acquire(self):
         while True:
             for i in range(self.n):
-                f = open(self.dir / f'slot-{i}', 'a+')
+                f = open(self.dir / f'slot-{i}', 'a+b')
                 try:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _lock_slot(f)
                 except OSError:
                     f.close()
                     continue
@@ -67,7 +91,7 @@ class CrossProcessSlots:
         if token is None:
             return
         try:
-            fcntl.flock(token.fileno(), fcntl.LOCK_UN)
+            _unlock_slot(token)
         finally:
             token.close()
 

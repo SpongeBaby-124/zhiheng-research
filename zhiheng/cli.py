@@ -123,8 +123,18 @@ def cmd_advance(args):
     log = Ledger(args.db)
     try:
         view = log.view()
-        log.add('CLOCK', {'tick': int(args.tick)})
-        print(f"tick {view['tick']} -> {args.tick}; live facts may now expire (run planner via script)")
+        target = int(args.tick)
+        # 与 ResearchEngine.advance 同口径：时钟只能单调前进
+        if target < view['tick']:
+            raise SystemExit(f"clock must be monotone: {target} < {view['tick']}")
+        if target == view['tick']:
+            print(f"tick unchanged at {target}")
+            return
+        before = set(live_facts(view))
+        after = set(live_facts(dict(view, tick=target)))
+        material = before != after or (view['review_at'] is not None and target >= view['review_at'])
+        log.add('CLOCK' if material else 'IDLE_CLOCK', {'tick': target})
+        print(f"tick {view['tick']} -> {target}; live facts may now expire (run planner via script)")
     finally:
         log.close()
 

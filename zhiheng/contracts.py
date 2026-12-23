@@ -36,7 +36,7 @@ class Decision:
     add: list[Ticket] = field(default_factory=list)
     cancel: list[str] = field(default_factory=list)
     review_at: int | None = None  # absolute business-clock tick
-    target: list[Target] = field(default_factory=list)   # plan's conclusion (empty -> engine falls back to ranked top1)
+    target: list[Target] = field(default_factory=list)   # 计划结论：空列表 = 显式清仓（全现金），不会回退到排名第一
     why_better: str = ''          # why this target beats holding what we have
     evidence: list[str] = field(default_factory=list)    # fact ids supporting the trade-off
     rejudge_if: str = ''          # what would make the planner change its mind

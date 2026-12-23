@@ -25,12 +25,5 @@ class PydanticPlanner:
         self.agent = agent
 
     async def __call__(self, context):
-        from dataclasses import replace
-        out = (await self.agent.run(encode(context))).output
-        live = {f['id'] for f in context.get('evidence', [])}
-        ev = [x for x in (out.evidence or []) if x in live]
-        uni = set((context.get('mandate') or {}).get('universe') or [])
-        tg = [t for t in (out.target or []) if t.symbol in uni]
-        if ev != list(out.evidence or []) or len(tg) != len(out.target or []):
-            out = replace(out, evidence=ev, target=tg)
-        return out
+        # 不静默修补模型输出：非法 evidence / target 一律交给引擎 _check() 拒收并留痕
+        return (await self.agent.run(encode(context))).output

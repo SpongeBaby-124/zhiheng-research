@@ -106,9 +106,17 @@ class ResearchEngine:
                 total += float(w)
             if total > 1.0 + 1e-9: raise ValueError('target weights exceed one')
             if not isinstance(d.why_better, str) or not 0 < len(d.why_better.strip()) <= 2000: raise ValueError('missing why_better')
+        if d.action == 'publish':
+            # 无论目标是否为空（含清仓），rejudge_if 与 evidence 都必须通过校验
             if not isinstance(d.rejudge_if, str) or len(d.rejudge_if) > 2000: raise ValueError('invalid rejudge_if')
             live = live_facts(s)
             if any(not isinstance(x, str) or x not in live for x in (d.evidence or [])): raise ValueError('evidence not live facts')
+            if not tg:
+                # 清仓：账户确有持仓时必须说明理由；无账户快照（离线研究）或本就全现金时不强制
+                acct = s.get('account')
+                held = any(float(q or 0) > 0 for q in ((acct or {}).get('positions') or {}).values())
+                if held and (not isinstance(d.why_better, str) or not 0 < len(d.why_better.strip()) <= 2000):
+                    raise ValueError('missing why_better')
 
     async def decide(self):
         async with self.planning:
@@ -140,14 +148,16 @@ class ResearchEngine:
                     self.log.add('STATE', dict(key=k,state=st))
                 if d.action=='publish':
                     plan=compare(s)
-                    if plan.get('selected') is not None:
+                    acct = s.get('account')
+                    # 只要有目标、有账户快照或排名已确定，就必须落地 target/orders；
+                    # 不能因为个别标的缺数据（selected 为空）而静默丢弃决策
+                    if plan.get('selected') is not None or d.target or acct is not None:
                         # 空 target = 模型显式要全现金（清仓）；不再回退到「排名第一满仓」
                         tg = [dict(symbol=t.symbol, weight=float(t.weight)) for t in (d.target or [])]
                         plan['target'] = tg
                         plan['why_better'] = getattr(d, 'why_better', '')
                         plan['evidence'] = list(getattr(d, 'evidence', []) or [])
                         plan['rejudge_if'] = getattr(d, 'rejudge_if', '')
-                        acct = s.get('account')
                         if acct is not None:
                             plan['orders'] = compute_orders(tg, acct)
                             plan['account_as_of'] = acct.get('as_of')
