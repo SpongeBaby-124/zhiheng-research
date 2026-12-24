@@ -1,15 +1,17 @@
-"""Label convention for sim-market ret7d facts.
+"""Label convention for sim-market ret7d facts and suspension valuation.
 
 The fact id date is the *availability* date (tick = (day+1)*24h, i.e. the UTC date on which the
 close of `day` becomes final), not the date of the last close used. These tests pin that down so
 "ret7d:SYM:2025-09-17" can never be mistaken for a look-ahead label.
 """
+import asyncio
 from decimal import Decimal
 import tempfile
 import unittest
 
+from zhiheng.contracts import Decision, Target
 from zhiheng.runner import build_fact
-from zhiheng.simworld import DAY_MS, SimMarket
+from zhiheng.simworld import DAY_MS, SimMarket, run_world
 
 
 class Ret7dLabelTests(unittest.TestCase):
@@ -54,6 +56,26 @@ class Ret7dLabelTests(unittest.TestCase):
             m = SimMarket(closes, tmp)
             with self.assertRaisesRegex(RuntimeError, 'no data at day'):
                 m.window_return('SYM', window=7, now_ms=(self.day + 1) * DAY_MS)
+
+    def test_suspended_position_uses_last_known_price_instead_of_zero(self):
+        # B20 回归：停牌日估值应沿用最近已知收盘价，净值不得假崩盘归零
+        d0 = self.day
+        closes = {
+            'AAAUSDT': {d: '100.0' for d in range(d0 - 15, d0 + 6) if d != d0 + 2},  # d0+2 停牌一天
+            'BBBUSDT': {d: '100.0' for d in range(d0 - 15, d0 + 6)},
+        }
+        called = {'n': 0}
+
+        async def planner(ctx):
+            called['n'] += 1
+            if called['n'] == 1:
+                return Decision('publish', 'buy', target=[Target('AAAUSDT', 0.8)], why_better='buy A')
+            return Decision('wait', 'hold')
+
+        out = asyncio.run(run_world(closes, d0, 4, planner=planner, init_cash=1000.0))
+        equities = [row['equity'] for row in out['daily']]
+        # 任何一天（包含停牌日 d0+2）净值都应接近 1000，绝不会骤降到 200
+        self.assertTrue(all(eq > 950.0 for eq in equities), f'停牌日净值异常归零: {equities}')
 
 
 if __name__ == '__main__':

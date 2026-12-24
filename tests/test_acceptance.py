@@ -83,16 +83,20 @@ class AcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('B=4@0', l.view()['facts'])
 
     async def test_s4_new_evidence_can_flip_ranking(self):
+        # 先确立 A=6 领先 B=4，随后新证据把 B 抬升至 9，真正触发排名翻转
         e, l = self.make()
         for f in (fact('A', 6), fact('B', 4), fact('C', 3)):
             e.ingest(f)
-        e.ingest(fact('B', 5, available=1, replaces='B=4@0'))
+        await e.run()
+        self.assertEqual(l.view()['plans'][-1]['selected'], 'A')
+
+        e.ingest(fact('B', 9, available=1, replaces='B=4@0'))
         e.advance(1)
         await e.run()
         plan = l.view()['plans'][-1]
-        self.assertEqual((plan['status'], plan['selected']), ('model_optimal', 'A'))
+        self.assertEqual((plan['status'], plan['selected']), ('model_optimal', 'B'))
         self.assertEqual([(r['subject'], r['value']) for r in plan['ranked']],
-                         [('A', '6'), ('B', '5'), ('C', '3')])
+                         [('B', '9'), ('A', '6'), ('C', '3')])
 
     async def test_s5_new_challenger_and_old_snapshot_coverage(self):
         e, l = self.make()
@@ -126,11 +130,17 @@ class AcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state['selected'])
 
     async def test_counterexample_ties_keep_current_plan(self):
+        # 先令字母序靠后的 B 胜出，再令字母序靠前的 A 追平 B，真实验证并列时保留旧计划 B 而非切换回 A
         e, l = self.make(universe=('A', 'B'))
-        e.ingest(fact('A', 6))
+        e.ingest(fact('A', 4))
         e.ingest(fact('B', 6))
+        await e.run()
+        self.assertEqual(l.view()['plans'][-1]['selected'], 'B')
+
+        e.ingest(fact('A', '6.00', available=1, replaces='A=4@0'))
+        e.advance(1)
         await e.run()
         plan = l.view()['plans'][-1]
         self.assertEqual(plan['ties'], ['A', 'B'])
-        self.assertEqual(plan['selected'], 'A')
+        self.assertEqual(plan['selected'], 'B')
         self.assertEqual(plan['status'], 'model_optimal')

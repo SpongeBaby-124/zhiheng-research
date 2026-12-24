@@ -15,10 +15,17 @@ ZHIHENG_RATE_LOCK_DIR (default /tmp/zhiheng-ratelimit).
 from __future__ import annotations
 
 import asyncio
-import fcntl
+import json
 import os
 import random
+import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows 环境无 fcntl，回退到标准库 msvcrt 文件锁
+    fcntl = None
+    import msvcrt
 
 try:
     import httpx2 as httpx  # this venv ships openai 3.x on httpx2
@@ -28,7 +35,25 @@ except ImportError:  # pragma: no cover - older envs
     _HTTPX_NAME = 'httpx'
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
-DEFAULT_LOCK_DIR = '/tmp/zhiheng-ratelimit'
+DEFAULT_LOCK_DIR = str(Path(tempfile.gettempdir()) / 'zhiheng-ratelimit')
+
+
+def _lock_slot(fh) -> None:
+    """跨平台非阻塞排他锁。"""
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+
+
+def _unlock_slot(fh) -> None:
+    """跨平台解锁。"""
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    else:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -54,9 +79,9 @@ class CrossProcessSlots:
     async def acquire(self):
         while True:
             for i in range(self.n):
-                f = open(self.dir / f'slot-{i}', 'a+')
+                f = open(self.dir / f'slot-{i}', 'a+b')
                 try:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _lock_slot(f)
                 except OSError:
                     f.close()
                     continue
@@ -67,7 +92,7 @@ class CrossProcessSlots:
         if token is None:
             return
         try:
-            fcntl.flock(token.fileno(), fcntl.LOCK_UN)
+            _unlock_slot(token)
         finally:
             token.close()
 
@@ -84,7 +109,7 @@ class BackoffTransport(httpx.AsyncBaseTransport):
         self.retries = 0
 
     def _delay(self, resp, attempt: int) -> float:
-        ra = resp.headers.get('retry-after')
+        ra = resp.headers.get('retry-after') if resp is not None else None
         if ra:
             try:
                 return min(self.max_delay, float(ra))
@@ -96,14 +121,59 @@ class BackoffTransport(httpx.AsyncBaseTransport):
         attempt = 0
         while True:
             token = await self.slots.acquire()
+            err = None
+            resp = None
+            retry_resp = None
+            bad_empty_finish = False
             try:
                 resp = await self.inner.handle_async_request(request)
+                if resp.status_code in RETRY_STATUS and attempt < self.max_retries:
+                    await resp.aread()
+                    await resp.aclose()
+                    retry_resp = resp
+                else:
+                    # 兜底上游偶发畸形响应：在持槽与传输异常保护内读完 JSON 响应体再释放槽位，
+                    # 既防止响应未读完提前突破并发上限，又能在 aread() 断连时正常退避重试
+                    ctype = (resp.headers.get('content-type') or '').lower()
+                    if resp.status_code == 200 and 'json' in ctype:
+                        raw = await resp.aread()
+                        if attempt < self.max_retries:
+                            try:
+                                data = json.loads(raw)
+                                choices = data.get('choices') if isinstance(data, dict) else None
+                                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                                    if choices[0].get('finish_reason') == '':
+                                        bad_empty_finish = True
+                            except Exception:
+                                pass
+                            if bad_empty_finish:
+                                await resp.aclose()
+            except (httpx.TransportError, OSError) as exc:
+                err = exc
+                if resp is not None:
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
             finally:
+                # 无论成功、重试还是传输异常，必须先释放并发槽位再退避等待
                 self.slots.release(token)
-            if resp.status_code in RETRY_STATUS and attempt < self.max_retries:
-                await resp.aread()
-                await resp.aclose()
-                delay = self._delay(resp, attempt)
+            if err is not None:
+                if attempt >= self.max_retries:
+                    raise err
+                delay = self._delay(None, attempt)
+                attempt += 1
+                self.retries += 1
+                await self._sleep(delay)
+                continue
+            if retry_resp is not None:
+                delay = self._delay(retry_resp, attempt)
+                attempt += 1
+                self.retries += 1
+                await self._sleep(delay)
+                continue
+            if bad_empty_finish:
+                delay = self._delay(None, attempt)
                 attempt += 1
                 self.retries += 1
                 await self._sleep(delay)

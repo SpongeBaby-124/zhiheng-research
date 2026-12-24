@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-model = ["pydantic-ai-slim==2.81.0"]
+model = ["pydantic-ai-slim==2.81.0", "openai>=1.0"]
 
 [project.scripts]
 zhiheng = "zhiheng.demo:main"

@@ -20,7 +20,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from zhiheng.llm import BASE_URL, api_key  # noqa: E402
+from zhiheng.llm import BASE_URL, api_key, make_client  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / 'bench'
@@ -28,22 +28,34 @@ DEFAULT_MODELS = 'deepseek-v4.1-flash,deepseek-v4-pro,kimi-k3,glm-5.3,qwen3.8-ma
 
 
 def parse_decision(text):
-    """Extract the first JSON object; return (pick, confidence, reason)."""
+    """Extract the first valid JSON object; return (pick, confidence, reason)."""
     if not text:
         return None, None, None
-    cand = text
+    obj = None
     fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.S)
     if fenced:
-        cand = fenced.group(1)
-    else:
-        start = text.find('{')
-        end = text.rfind('}')
-        if start >= 0 and end > start:
-            cand = text[start:end + 1]
-    try:
-        obj = json.loads(cand)
-    except Exception:
-        return None, None, None
+        try:
+            cand = json.loads(fenced.group(1))
+            if isinstance(cand, dict):
+                obj = cand
+        except Exception:
+            obj = None
+    if obj is None:
+        # 用 raw_decode 逐个尝试提取首个完整 JSON 对象，避免正文含多个 {...} 跨块截取失败
+        dec = json.JSONDecoder()
+        pos = 0
+        while True:
+            idx = text.find('{', pos)
+            if idx < 0:
+                break
+            try:
+                cand, _ = dec.raw_decode(text, idx)
+                if isinstance(cand, dict):
+                    obj = cand
+                    break
+            except Exception:
+                pass
+            pos = idx + 1
     if not isinstance(obj, dict):
         return None, None, None
     pick = obj.get('pick')
@@ -53,10 +65,14 @@ def parse_decision(text):
         pick = pick.strip().upper().replace(' ', '')
     if not isinstance(pick, str):
         pick = None
-    try:
-        conf = int(conf)
-    except Exception:
+    if isinstance(conf, bool):
         conf = None
+    else:
+        try:
+            c_int = int(conf)
+            conf = c_int if 0 <= c_int <= 100 else None
+        except Exception:
+            conf = None
     if not isinstance(reason, str):
         reason = None
     return pick, conf, reason
@@ -65,20 +81,27 @@ def parse_decision(text):
 PARAMS = {}
 
 
-def _params(model):
-    if model not in PARAMS:
-        PARAMS[model] = dict(max_tokens=2500, reasoning_effort='low', temperature=0)
-        if model == 'minimax-m3':
-            # reasoning 会把 2500 吃光、拿不到 JSON，单独给更大预算
-            PARAMS[model]['max_tokens'] = 6000
-    return dict(PARAMS[model])
+async def _get_params(model, params_lock=None):
+    async def _init():
+        if model not in PARAMS:
+            PARAMS[model] = dict(max_tokens=2500, reasoning_effort='low', temperature=0)
+            if model == 'minimax-m3':
+                # reasoning 会把 2500 吃光、拿不到 JSON，单独给更大预算
+                PARAMS[model]['max_tokens'] = 6000
+        return dict(PARAMS[model])
+    if params_lock is not None:
+        async with params_lock:
+            return await _init()
+    return await _init()
 
 
-async def call_model(client, model, item, timeout, retries, api_model=None):
+async def call_model(client, model, item, timeout, retries, api_model=None, params_lock=None):
     last_err = None
-    for attempt in range(retries):
+    param_drops = 0
+    attempt = 0
+    while attempt < retries:
         t0 = time.monotonic()
-        params = _params(model)
+        params = await _get_params(model, params_lock)
         try:
             resp = await asyncio.wait_for(
                 client.chat.completions.create(
@@ -89,7 +112,11 @@ async def call_model(client, model, item, timeout, retries, api_model=None):
             content = msg.content or ''
             if resp.choices[0].finish_reason == 'length' and len(content) < 10:
                 # reasoning ate the budget: retry once with more room
-                PARAMS[model]['max_tokens'] = 6000
+                if params_lock is not None:
+                    async with params_lock:
+                        PARAMS[model]['max_tokens'] = 6000
+                else:
+                    PARAMS[model]['max_tokens'] = 6000
                 raise RuntimeError('finish_reason=length; retrying with larger max_tokens')
             usage = resp.usage
             pick, conf, reason = parse_decision(content)
@@ -102,16 +129,30 @@ async def call_model(client, model, item, timeout, retries, api_model=None):
                         error=None)
         except Exception as exc:
             msg = str(exc)
-            # Some models reject reasoning_effort/temperature: drop the offending key and retry.
-            if any(k in msg for k in ('reasoning_effort', 'temperature')) and len(params) > 1:
-                bad = [k for k in ('reasoning_effort', 'temperature') if k in msg and k in PARAMS[model]]
-                if not bad:
-                    bad = ['reasoning_effort'] if 'reasoning_effort' in PARAMS[model] else ['temperature']
-                for k in bad:
-                    PARAMS[model].pop(k, None)
-                continue
             last_err = f'{type(exc).__name__}: {msg[:300]}'
-            await asyncio.sleep(min(20, 2 * (attempt + 1) ** 2))
+            # 仅删除错误信息中明确提到的且仍在 PARAMS 中的字段；若已被并发协程删掉则直接按最新参数重试，绝不误删 temperature=0
+            mentioned = [k for k in ('reasoning_effort', 'temperature') if k in msg]
+            if mentioned and len(params) > 1 and param_drops < 3:
+                async def _drop():
+                    changed = False
+                    for k in mentioned:
+                        if k in PARAMS[model]:
+                            PARAMS[model].pop(k, None)
+                            changed = True
+                    # 若当前协程用了旧参数（该 key 在 params 里但已被其他协程从 PARAMS 删掉），直接重跑不误删其他字段
+                    stale_param = any(k in params and k not in PARAMS[model] for k in mentioned)
+                    return changed or stale_param
+                if params_lock is not None:
+                    async with params_lock:
+                        should_retry = await _drop()
+                else:
+                    should_retry = await _drop()
+                if should_retry:
+                    param_drops += 1
+                    continue
+            attempt += 1
+            if attempt < retries:
+                await asyncio.sleep(min(20, 2 * (attempt ** 2)))
     return dict(model=model, id=item['id'], split=item['split'], pick=None, raw_pick=None, valid=False,
                 confidence=None, reason=None, content=None, latency_s=None, usage=None, error=last_err)
 
@@ -129,7 +170,6 @@ async def main():
     ap.add_argument('--base-url', default=BASE_URL)
     a = ap.parse_args()
 
-    from openai import AsyncOpenAI
     items = [json.loads(l) for l in Path(a.items).read_text(encoding='utf-8').splitlines() if l.strip()]
     if a.split != 'all':
         items = [x for x in items if x['split'] == a.split]
@@ -141,12 +181,14 @@ async def main():
         models.append(lab); remote[lab] = rid or lab
 
     out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if out_path.exists():
         for line in out_path.read_text(encoding='utf-8').splitlines():
             try:
                 r = json.loads(line)
-                if r.get('pick') is not None:
+                # 只要无 API 报错（含模型返回非法币种 valid=False），断点续跑即视为已作答不无限重跑
+                if not r.get('error'):
                     done.add((r['model'], r['id']))
             except Exception:
                 continue
@@ -158,16 +200,19 @@ async def main():
     hdr = {'User-Agent': 'zhiheng-bench/0.1'}
     if 'opencode' in a.base_url:
         hdr['x-opencode-session'] = str(uuid.uuid4())
-    clients = {m: AsyncOpenAI(base_url=a.base_url, api_key=key, default_headers=dict(hdr)) for m in models}
+    # 走 zhiheng.llm.make_client：自带跨进程并发上限和 429/5xx 退避，避免默认并发直接打爆限流
+    clients = {m: make_client(a.base_url, key, dict(hdr)) for m in models}
     sem = asyncio.Semaphore(a.concurrency)
     lock = asyncio.Lock()
+    params_lock = asyncio.Lock()   # 在当前事件循环内创建，避免跨事件循环绑定
     completed = 0
     failed = 0
     t0 = time.monotonic()
 
     async def run_one(model, item):
         async with sem:
-            res = await call_model(clients[model], model, item, a.timeout, a.retries, api_model=remote.get(model, model))
+            res = await call_model(clients[model], model, item, a.timeout, a.retries,
+                                   api_model=remote.get(model, model), params_lock=params_lock)
         async with lock:
             with out_path.open('a', encoding='utf-8') as f:
                 f.write(json.dumps(res, ensure_ascii=False) + '\n')
@@ -178,9 +223,12 @@ async def main():
             if completed % 25 == 0 or completed == len(tasks):
                 print(f'{completed}/{len(tasks)} elapsed={time.monotonic()-t0:.0f}s failed={failed}', flush=True)
 
-    for chunk_start in range(0, len(tasks), 250):
-        chunk = tasks[chunk_start:chunk_start + 250]
-        await asyncio.gather(*[run_one(m, it) for m, it in chunk])
+    try:
+        for chunk_start in range(0, len(tasks), 250):
+            chunk = tasks[chunk_start:chunk_start + 250]
+            await asyncio.gather(*[run_one(m, it) for m, it in chunk])
+    finally:
+        await asyncio.gather(*(c.close() for c in clients.values() if hasattr(c, 'close')), return_exceptions=True)
     print(f'DONE completed={completed} failed={failed} in {time.monotonic()-t0:.0f}s', flush=True)
 
 

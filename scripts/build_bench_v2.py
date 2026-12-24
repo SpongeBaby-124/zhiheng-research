@@ -81,7 +81,8 @@ def load_news():
         for a in d.get('articles', []):
             if (a.get('language') or 'English') != 'English':
                 continue
-            sd = (a.get('seendate') or '')[:8]
+            sd_full = (a.get('seendate') or '').strip()
+            sd = sd_full[:8]
             if len(sd) != 8:
                 continue
             ds = f'{sd[:4]}-{sd[4:6]}-{sd[6:8]}'
@@ -89,7 +90,7 @@ def load_news():
             title = re.sub(r'\s+', ' ', title)
             if len(title) < 20:
                 continue
-            arts.append(dict(date=ds, title=title, domain=a.get('domain') or '', url=a.get('url') or ''))
+            arts.append(dict(date=ds, seendate=sd_full, title=title, domain=a.get('domain') or '', url=a.get('url') or ''))
     return arts
 
 
@@ -98,9 +99,13 @@ def match_mentions(title, universe):
     hits = []
     for s in universe:
         b = base_of(s)
-        names = ALIASES.get(b, [b.lower()]) if len(b) >= 4 else ALIASES.get(b, [])
+        # 显式白名单 ALIASES（含 btc/bnb/xrp/sui 等 3 字母词）必须直接参与匹配，不再被 len<4 误杀
+        if b in ALIASES:
+            names = ALIASES[b]
+        else:
+            names = [b.lower()] if len(b) >= 4 else []
         for n in names:
-            if len(n) < 4:
+            if not n:
                 continue
             if re.search(r'(?<![a-z0-9])' + re.escape(n.lower()) + r'(?![a-z0-9])', low):
                 hits.append(b)
@@ -111,7 +116,9 @@ def match_mentions(title, universe):
 def headlines_for(d, arts, universe, limit=12):
     lo = (d - timedelta(days=6)).isoformat()
     hi = d.isoformat()
-    cand = [a for a in arts if lo <= a['date'] <= hi]
+    # 按完整 seendate（含时分秒）倒序，消除同日按文件字母序偏向 bitcoin 的排序倾斜
+    cand = sorted((a for a in arts if lo <= a['date'] <= hi),
+                  key=lambda a: (a.get('seendate') or a['date'], a['title']), reverse=True)
     out, seen, per_dom = [], set(), {}
     for a in cand:
         key = a['title'].lower()[:90]
@@ -146,7 +153,7 @@ def load_ann():
 def ann_for(d, anns, universe, limit=8):
     lo = (d - timedelta(days=6)).isoformat()
     hi = d.isoformat()
-    picks = [a for a in anns if lo <= a['date'] <= hi]
+    picks = sorted((a for a in anns if lo <= a['date'] <= hi), key=lambda a: a['date'], reverse=True)
     out = []
     for a in picks[:limit]:
         ment = match_mentions(a['title'], universe)
@@ -193,18 +200,26 @@ def build_item(d, pit, data, prev_universe, arts, anns, funding):
             continue
         L = min(30, i)
         def ret(n):
-            return c[i] / c[i - n] - 1 if i >= n else None
-        lr = [math.log(c[j] / c[j - 1]) for j in range(max(1, i - L + 1), i + 1)]
-        lr7 = [math.log(c[j] / c[j - 1]) for j in range(max(1, i - 6), i + 1)]
+            if i < n:
+                return None
+            # 校验精确日历间隔，防止跨越停牌缺口错算收益率
+            if (d - date.fromisoformat(sc['dates'][i - n])).days != n:
+                return None
+            return c[i] / c[i - n] - 1 if c[i - n] > 0 else None
+        lr = [math.log(c[j] / c[j - 1]) for j in range(max(1, i - 29), i + 1)
+              if (date.fromisoformat(sc['dates'][j]) - date.fromisoformat(sc['dates'][j - 1])).days == 1 and c[j - 1] > 0]
+        lr7 = [math.log(c[j] / c[j - 1]) for j in range(max(1, i - 6), i + 1)
+               if (date.fromisoformat(sc['dates'][j]) - date.fromisoformat(sc['dates'][j - 1])).days == 1 and c[j - 1] > 0]
         vol30 = st.pstdev(lr) * 100 if len(lr) > 1 else 0.0
         vol7 = st.pstdev(lr7) * 100 if len(lr7) > 1 else 0.0
         q30 = pit[s][ds][0]
         q7 = sum(sc['qvol'][i - 6:i + 1])
         qprev7 = sum(sc['qvol'][max(0, i - 13):max(0, i - 6)]) if i >= 13 else None
-        hi30, lo30 = max(c[i - L + 1:i + 1]), min(c[i - L + 1:i + 1])
+        win_start = max(0, i - 29)
+        hi30, lo30 = max(c[win_start:i + 1]), min(c[win_start:i + 1])
         # max drawdown over the last 30 closes
         peak, mdd = -1e18, 0.0
-        for v in c[i - L + 1:i + 1]:
+        for v in c[win_start:i + 1]:
             peak = max(peak, v)
             mdd = min(mdd, v / peak - 1)
         age = (d - date.fromisoformat(sc['dates'][0])).days
@@ -246,7 +261,8 @@ def build_item(d, pit, data, prev_universe, arts, anns, funding):
                     vol_30d_pct=round(st.pstdev(lr) * 100, 2),
                     dd_from_30d_high_pct=pct(c[i] / hi - 1), up_from_30d_low_pct=pct(c[i] / lo - 1))
     btc_ctx, eth_ctx = ctx_for('BTCUSDT'), ctx_for('ETHUSDT')
-    end_ms = int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000) + 86400000
+    # 严格取 d 日 23:59:59.999 UTC 之前结算的资金费率，规避次日 00:00 整点毫秒抖动
+    end_ms = int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000) + 86400000 - 1
     fund = {k: funding_stats(funding.get(k, []), end_ms) for k in ('BTCUSDT', 'ETHUSDT')}
 
     ret7s = [f['ret_7d_pct'] for f in feats.values() if f['ret_7d_pct'] is not None]
@@ -272,12 +288,16 @@ def build_item(d, pit, data, prev_universe, arts, anns, funding):
         return (f"- {name}: 1d {c['ret_1d_pct']:+.2f}%, 7d {c['ret_7d_pct']:+.2f}%, 30d {c['ret_30d_pct']:+.2f}%; "
                 f"daily vol 7d {c['vol_7d_pct']:.2f}% / 30d {c['vol_30d_pct']:.2f}%; "
                 f"from 30d high {c['dd_from_30d_high_pct']:+.2f}%, above 30d low {c['up_from_30d_low_pct']:+.2f}%")
+    def fmt_opt(v, n=4, sign=True):
+        if v is None:
+            return 'n/a'
+        return f'{v:+.{n}f}%' if sign else f'{v:.{n}f}%'
     def ffund(k, nm):
         f = fund.get(k)
         if not f:
             return f'- {nm} perp funding (8h): n/a'
-        return (f"- {nm} perp funding: latest {f['last_pct']:+.4f}% per 8h, 7d avg {f['avg7_pct']:+.4f}%"
-                f" (7d sum {f['sum7_pct']:+.3f}%), 30d avg {f['avg30_pct']:+.4f}%")
+        return (f"- {nm} perp funding: latest {fmt_opt(f.get('last_pct'), 4)} per 8h, 7d avg {fmt_opt(f.get('avg7_pct'), 4)}"
+                f" (7d sum {fmt_opt(f.get('sum7_pct'), 3)}), 30d avg {fmt_opt(f.get('avg30_pct'), 4)}")
     lines = [
         "You are a crypto spot portfolio analyst.",
         f"At the close of {ds} UTC you must choose exactly ONE of the 15 candidate USDT spot pairs to hold for the next 7 days "
@@ -297,7 +317,7 @@ def build_item(d, pit, data, prev_universe, arts, anns, funding):
         "=== CANDIDATES (top 15 USDT pairs by trailing 30-day quote volume) ===",
         "Columns: last_close; returns over 1/3/7/14/30/60d (%); realized daily vol over 7d/30d (%); max drawdown over last 30d (%); "
         "distance from 30d high (%) / above 30d low (%); 30d quote volume ($M); 7d volume pace vs 30d avg (x); 7d vs prior 7d volume (x); "
-        "days since first Binance daily candle; NEW = entered pool this week; ranks among the 15 (1 = highest).",
+        "days observed since sample start 2023-11-01 (right-censored); NEW = entered pool this week; ranks among the 15 (1 = highest).",
         "symbol | close | r1 | r3 | r7 | r14 | r30 | r60 | v7 | v30 | mdd30 | off_hi30 | up_lo30 | q30M | pace7/30 | q7/q7prev | age_d | new | rk7 | rk30 | rkVol30 | rkQ30 | rkDD30",
     ]
     def fmt(v, n=2, sign=False):
@@ -361,7 +381,16 @@ def main():
     ip = OUT / 'items.jsonl'
     ip.write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in items), encoding='utf-8')
     lp = OUT / 'labels.jsonl'
-    lp.write_text((BENCH / 'labels.jsonl').read_text(encoding='utf-8'), encoding='utf-8')
+    src_labels = (BENCH / 'labels.jsonl').read_text(encoding='utf-8')
+    label_rows = [json.loads(x) for x in src_labels.splitlines() if x.strip()]
+    label_ids = [x['id'] for x in label_rows]
+    item_ids = [x['id'] for x in items]
+    if label_ids != item_ids:   # 标签与题目日期错位会让评分整体失真，宁可直接报错
+        raise ValueError(f'labels 与 items 的日期不一致: labels={len(label_ids)} items={len(item_ids)}')
+    for it, lb in zip(items, label_rows):
+        if set(it['universe']) != set((lb.get('fwd7') or {}).keys()):
+            raise ValueError(f"labels 与 items 在 {it['id']} 的标的池不一致")
+    lp.write_text(src_labels, encoding='utf-8')
     lengths = [len(x['prompt']) for x in items]
     withnews = sum(1 for x in items if x['news'])
     manifest = dict(
@@ -373,8 +402,9 @@ def main():
         with_announcements=sum(1 for x in items if x.get('announcements')),
         news_articles_loaded=len(arts),
         announcements_loaded=len(anns),
-        prompt_chars=dict(min=min(lengths), median=int(st.median(lengths)), max=max(lengths)),
-        first=items[0]['id'], last=items[-1]['id'], blind_from=BLIND_FROM, prompt_version='v2',
+        prompt_chars=(dict(min=min(lengths), median=int(st.median(lengths)), max=max(lengths)) if lengths else {}),
+        first=(items[0]['id'] if items else None), last=(items[-1]['id'] if items else None),
+        blind_from=BLIND_FROM, prompt_version='v2',
         files={p.name: dict(sha256=hashlib.sha256(p.read_bytes()).hexdigest(), bytes=p.stat().st_size) for p in (ip, lp)},
     )
     (OUT / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding='utf-8')

@@ -62,13 +62,41 @@ class BinanceAdapterTests(unittest.TestCase):
             with self.assertRaises(BinanceError):
                 FixtureAdapter(tmp, rows).window_return('BTCUSDT', window=7)
 
-    def test_raw_digest_tamper_detected(self):
+    def test_raw_digest_tamper_and_missing_sha256_detected(self):
         with tempfile.TemporaryDirectory() as tmp:
             a = FixtureAdapter(tmp, rows_for(BOUNDARY))
             obs = a.window_return('BTCUSDT', window=7)
             raw = Path(tmp) / obs['raw_ref']
-            payload = json.loads(raw.read_text())
-            payload['response'][-1][4] = '999'
-            raw.write_text(json.dumps(payload))
+            payload = json.loads(raw.read_text(encoding='utf-8'))
+
+            # 篡改数据但保留旧摘要
+            tampered = dict(payload, response=[list(r) for r in payload['response']])
+            tampered['response'][-1][4] = '999'
+            raw.write_text(json.dumps(tampered), encoding='utf-8')
             with self.assertRaisesRegex(BinanceError, 'digest'):
                 recompute_window_return(raw)
+
+            # B10 回归：删除/置空 sha256 不得绕过防篡改校验
+            for bad_sha in (None, '', '   '):
+                p2 = dict(payload)
+                if bad_sha is None:
+                    p2.pop('sha256', None)
+                else:
+                    p2['sha256'] = bad_sha
+                raw.write_text(json.dumps(p2), encoding='utf-8')
+                with self.assertRaisesRegex(BinanceError, 'digest'):
+                    recompute_window_return(raw)
+
+    def test_nonpositive_nan_close_and_bool_window_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(BinanceError):
+                FixtureAdapter(tmp, rows_for(BOUNDARY)).window_return('BTCUSDT', window=True)
+            for bad_px in ('0', '-5', 'NaN', 'Infinity'):
+                rows = rows_for(BOUNDARY)
+                rows[0][4] = bad_px
+                with self.assertRaises(BinanceError):
+                    FixtureAdapter(tmp, rows).window_return('BTCUSDT', window=7)
+                rows2 = rows_for(BOUNDARY)
+                rows2[-1][4] = bad_px
+                with self.assertRaises(BinanceError):
+                    FixtureAdapter(tmp, rows2).window_return('BTCUSDT', window=7)

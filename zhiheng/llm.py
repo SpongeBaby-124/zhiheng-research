@@ -23,10 +23,8 @@ from .providers import PLANNER_INSTRUCTIONS
 
 BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
 DEFAULT_MODEL = 'deepseek-v4.1-flash'
-ENV_PATHS = [
-    os.path.expanduser('~/TencentDB-Agent-Memory/deploy/global-images/.env'),
-    os.path.expanduser('~/.hermes/.env'),
-]
+# 不再在 import 期冻结路径；运行期由 api_key() 动态读取 ZHIHENG_ENV_FILE
+ENV_PATHS: list[str] = []
 
 
 def make_client(base, api_key_value, headers):
@@ -42,10 +40,14 @@ def api_key():
         val = (os.environ.get(var) or '').strip()
         if val:
             return val
-    for path in ENV_PATHS:
+    paths = list(ENV_PATHS)
+    env_file = (os.environ.get('ZHIHENG_ENV_FILE') or '').strip()
+    if env_file and env_file not in paths:
+        paths.insert(0, env_file)
+    for path in paths:
         try:
             for line in Path(path).read_text(encoding='utf-8').splitlines():
-                for var in ('PROXY_UPSTREAM_API_KEY=', 'OPENCODE_GO_API_KEY='):
+                for var in ('PROXY_UPSTREAM_API_KEY=', 'OPENCODE_GO_API_KEY=', 'OPENCODE_API_KEY='):
                     if line.startswith(var):
                         return line.split('=', 1)[1].strip().strip('"').strip("'")
         except OSError:
@@ -57,7 +59,6 @@ def make_agent(model_name=DEFAULT_MODEL, key=None, base_url=None, instructions=N
     from pydantic_ai import Agent
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.openai import OpenAIProvider
-    from openai import AsyncOpenAI
     import uuid
     # OpenCode Go requires a session id header for routing.
     base = base_url or os.environ.get('ZHIHENG_BASE_URL') or BASE_URL
@@ -67,7 +68,10 @@ def make_agent(model_name=DEFAULT_MODEL, key=None, base_url=None, instructions=N
     client = make_client(base, key or api_key(), hdrs)
     provider = OpenAIProvider(openai_client=client)
     model = OpenAIChatModel(model_name, provider=provider)
-    return Agent(model, output_type=Decision, instructions=instructions or PLANNER_INSTRUCTIONS)
+    agent = Agent(model, output_type=Decision, instructions=instructions or PLANNER_INSTRUCTIONS)
+    agent._zhiheng_client = client
+    agent._zhiheng_base_url = base
+    return agent
 
 
 def _fixture_engine(facts):
@@ -90,39 +94,45 @@ async def run_acceptance(model_name=DEFAULT_MODEL, out_path=None, timeout=60.0):
         'gap_missing_B': [Fact('A=6', 'A', 'x', '6', 'fixture', 'fixture:A', 0)],
     }
     agent = make_agent(model_name)
+    actual_base = getattr(agent, '_zhiheng_base_url', None) or os.environ.get('ZHIHENG_BASE_URL') or BASE_URL
+    client = getattr(agent, '_zhiheng_client', None)
     results, total_in, total_out = [], 0, 0
-    for name, facts in cases.items():
-        engine, log = _fixture_engine(facts)
-        try:
-            view = log.view()
-            ctx = packet(view, context_budget(model_name)['budget_bytes'])
-            started = time.monotonic()
+    try:
+        for name, facts in cases.items():
+            engine, log = _fixture_engine(facts)
             try:
-                run = await asyncio.wait_for(agent.run(encode(ctx)), timeout)
-                decision, error = run.output, None
-                usage = run.usage
-                tokens = dict(input=int(usage.input_tokens or 0), output=int(usage.output_tokens or 0),
-                              cache_read=int(usage.cache_read_tokens or 0), requests=int(usage.requests or 0))
-            except Exception as exc:  # timeout, HTTP error, invalid structured output
-                decision, error, tokens = None, f'{type(exc).__name__}: {str(exc)[:300]}', {}
-            latency = round(time.monotonic() - started, 3)
-            valid, validation_error = False, None
-            if decision is not None:
+                view = log.view()
+                ctx = packet(view, context_budget(model_name)['budget_bytes'])
+                started = time.monotonic()
                 try:
-                    engine._check(decision, view)
-                    valid = True
-                except Exception as exc:
-                    validation_error = f'{type(exc).__name__}: {str(exc)[:200]}'
-            total_in += tokens.get('input', 0)
-            total_out += tokens.get('output', 0)
-            results.append(dict(case=name, decision=(asdict(decision) if decision is not None else None),
-                                valid=valid, error=error, validation_error=validation_error,
-                                tokens=tokens, latency_s=latency,
-                                action=(decision.action if decision else None),
-                                reason=(decision.reason if decision else None)))
-        finally:
-            log.close()
-    out = dict(model=model_name, base_url=BASE_URL, cases=results,
+                    run = await asyncio.wait_for(agent.run(encode(ctx)), timeout)
+                    decision, error = run.output, None
+                    usage = run.usage
+                    tokens = dict(input=int(usage.input_tokens or 0), output=int(usage.output_tokens or 0),
+                                  cache_read=int(usage.cache_read_tokens or 0), requests=int(usage.requests or 0))
+                except Exception as exc:  # timeout, HTTP error, invalid structured output
+                    decision, error, tokens = None, f'{type(exc).__name__}: {str(exc)[:300]}', {}
+                latency = round(time.monotonic() - started, 3)
+                valid, validation_error = False, None
+                if decision is not None:
+                    try:
+                        engine._check(decision, view)
+                        valid = True
+                    except Exception as exc:
+                        validation_error = f'{type(exc).__name__}: {str(exc)[:200]}'
+                total_in += tokens.get('input', 0)
+                total_out += tokens.get('output', 0)
+                results.append(dict(case=name, decision=(asdict(decision) if decision is not None else None),
+                                    valid=valid, error=error, validation_error=validation_error,
+                                    tokens=tokens, latency_s=latency,
+                                    action=(decision.action if decision else None),
+                                    reason=(decision.reason if decision else None)))
+            finally:
+                log.close()
+    finally:
+        if client is not None and hasattr(client, 'close'):
+            await client.close()
+    out = dict(model=model_name, base_url=actual_base, cases=results,
                tokens=dict(input=total_in, output=total_out), valid=sum(1 for r in results if r['valid']),
                total=len(results),
                note='cost is an estimate from list price; tokens are SDK-reported')

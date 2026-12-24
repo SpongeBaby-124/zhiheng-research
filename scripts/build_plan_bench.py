@@ -44,12 +44,15 @@ def day_index(s: str) -> int:
 
 def load_closes(symbols):
     closes = {}
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    boundary = (now_ms // 86400000) * 86400000
     for sym in symbols:
         p = EVAL / f'klines-{sym}.json'
         if not p.exists():
             continue
-        rows = json.loads(p.read_text())['rows']
-        closes[sym] = {int(r[0]) // 86400000: r[4] for r in rows}
+        rows = json.loads(p.read_text(encoding='utf-8'))['rows']
+        # 过滤未收盘当日 K 线，避免盘中价污染基准
+        closes[sym] = {int(r[0]) // 86400000: r[4] for r in rows if int(r[6]) < boundary}
     return closes
 
 
@@ -66,28 +69,31 @@ def fact_for(sym, d, close7, close_d):
 def expected(mandate, facts, tick):
     """Run the real engine over the same facts to get authoritative expectations."""
     log = Ledger()
-    eng = ResearchEngine(log, lambda ctx: None, {}, context_bytes=1_000_000)
-    eng.open(universe=mandate['universe'], metric=mandate['metric'], sources=mandate['sources'], tick=tick)
-    views = log.view()
-    for f in facts:
-        eng.ingest(Fact(f['id'], f['subject'], f['metric'], f['value'], f['source'], f['ref'],
-                        f['available'], f['expires'], f['replaces']))
-    c = compare(log.view())
-    live = live_facts(log.view())
-    log.close()
-    return c, live
+    try:
+        eng = ResearchEngine(log, lambda ctx: None, {}, context_bytes=1_000_000)
+        eng.open(universe=mandate['universe'], metric=mandate['metric'], sources=mandate['sources'], tick=tick)
+        for f in facts:
+            eng.ingest(Fact(f['id'], f['subject'], f['metric'], f['value'], f['source'], f['ref'],
+                            f['available'], f['expires'], f['replaces']))
+        c = compare(log.view())
+        live = live_facts(log.view())
+        return c, live
+    finally:
+        log.close()
 
 
 def build():
-    cfg = json.loads((ROOT / 'configs' / 'binance-spot-7d.json').read_text())
+    cfg = json.loads((ROOT / 'configs' / 'binance-spot-7d.json').read_text(encoding='utf-8'))
     symbols = cfg['universe']
     closes = load_closes(symbols)
     items = []
+    actual_dates = []
     for ds in DATES:
         d = day_index(ds)
-        universe = sorted(s for s in symbols if d in closes[s] and d - 7 in closes[s])
+        universe = sorted(s for s in symbols if s in closes and d in closes[s] and d - 7 in closes[s])
         if len(universe) < 5:
             continue
+        actual_dates.append(ds)
         mandate = dict(universe=universe, metric=METRIC, sources=[SOURCE])
         tick = (d + 1) * 24
         facts = [fact_for(s, d, closes[s][d - 7], closes[s][d]) for s in universe]
@@ -119,19 +125,19 @@ def build():
             fs = [stale if f['subject'] == universe[2] else f for f in facts]
             items.append(item('s1_stale', fs, 'one fact expired at tick'))
     OUT.mkdir(parents=True, exist_ok=True)
-    with (OUT / 'items.jsonl').open('w') as fh:
+    with (OUT / 'items.jsonl').open('w', encoding='utf-8') as fh:
         for it in items:
             fh.write(json.dumps(it, ensure_ascii=False) + '\n')
     stages = {}
     for it in items:
         stages[it['stage']] = stages.get(it['stage'], 0) + 1
     manifest = dict(name='zhiheng-plan-stage-bench', version=1, items=len(items), stages=stages,
-                    dates=DATES, built_at=datetime.now(timezone.utc).isoformat(),
+                    dates=actual_dates, built_at=datetime.now(timezone.utc).isoformat(),
                     metric=METRIC, source=SOURCE,
                     contract=dict(stage_item='mandate + facts + tick -> planner Decision',
                                   expected='computed by engine context.compare on the same ledger view'),
                     files=dict(items='items.jsonl'))
-    (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=1, ensure_ascii=False))
+    (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding='utf-8')
     print(json.dumps(manifest, indent=1, ensure_ascii=False))
     return items
 

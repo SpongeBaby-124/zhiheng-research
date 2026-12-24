@@ -14,23 +14,20 @@ def load_prompt(name=None):
     return p.read_text(encoding='utf-8').strip()
 
 
-PLANNER_INSTRUCTIONS = load_prompt()
+try:
+    PLANNER_INSTRUCTIONS = load_prompt()
+except OSError:
+    # 避免运行期传入非法 ZHIHENG_PROMPT 环境变量直接阻断整个包导入
+    PLANNER_INSTRUCTIONS = (PROMPT_DIR / 'expert_v1.txt').read_text(encoding='utf-8').strip()
 
 
 class PydanticPlanner:
     def __init__(self, model=None, *, agent=None):
         if agent is None:
             from pydantic_ai import Agent  # optional dependency, not used by offline engine
-            agent = Agent(model, output_type=Decision, instructions=PLANNER_INSTRUCTIONS)
+            agent = Agent(model, output_type=Decision, instructions=load_prompt())
         self.agent = agent
 
     async def __call__(self, context):
-        from dataclasses import replace
-        out = (await self.agent.run(encode(context))).output
-        live = {f['id'] for f in context.get('evidence', [])}
-        ev = [x for x in (out.evidence or []) if x in live]
-        uni = set((context.get('mandate') or {}).get('universe') or [])
-        tg = [t for t in (out.target or []) if t.symbol in uni]
-        if ev != list(out.evidence or []) or len(tg) != len(out.target or []):
-            out = replace(out, evidence=ev, target=tg)
-        return out
+        # 不静默修补模型输出：非法 evidence / target 一律交给引擎 _check() 拒收并留痕
+        return (await self.agent.run(encode(context))).output

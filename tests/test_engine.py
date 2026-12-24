@@ -206,3 +206,93 @@ class WaitSemanticsTests(unittest.IsolatedAsyncioTestCase):
         plans = [x['data'] for x in l.events() if x['kind'] == 'PLAN']
         self.assertEqual(len(plans), 2)
         self.assertTrue(plans[-1]['orders']['orders'], '重发旧权重在价格漂移后仍应产生再平衡订单')
+
+
+class EngineAuditRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def make(self, planner=publish, readers=None, **kw):
+        l = Ledger()
+        self.addCleanup(l.close)
+        e = ResearchEngine(l, planner, readers if readers is not None else {'market': noop}, **kw)
+        e.open(universe=['X', 'Y'], metric='x', sources=['primary', 'other'])
+        return e, l
+
+    async def test_b06_rejected_round_preserves_existing_review_at(self):
+        l = Ledger()
+        self.addCleanup(l.close)
+        l.add('ROUND', dict(base=0, context={}, decision=dict(action='wait', reason='ok', review_at=48)))
+        self.assertEqual(l.view()['review_at'], 48)
+        l.add('ROUND', dict(base=1, context={}, decision=dict(action='publish', reason='bad', rejected='bad target')))
+        self.assertEqual(l.view()['review_at'], 48)
+
+    async def test_b14_decimal_normalization_order_independent(self):
+        fs = [obs('X', 6), obs('Y', 8), obs('Y', '8.00', src='other')]
+        outcomes = []
+        for order in itertools.permutations(fs):
+            e, l = self.make()
+            for f in order:
+                e.ingest(f)
+            await e.run()
+            outcomes.append(compare(l.view()))
+        self.assertTrue(all(s == outcomes[0] for s in outcomes))
+        self.assertEqual(outcomes[0]['selected'], 'Y')
+
+    async def test_b04_account_change_marks_planner_stale(self):
+        begin, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_acct(c):
+            begin.set()
+            await release.wait()
+            return Decision('publish', 'stale_acct', target=[Target('X', 0.5)], why_better='x')
+
+        e, l = self.make(slow_acct)
+        l.add('ACCOUNT', dict(cash=100.0, positions={}, prices={'X': 10.0}, equity=100.0, as_of=0, open_orders=[]))
+        e.ingest(obs('X', 5))
+        t = asyncio.create_task(e.decide())
+        await begin.wait()
+        l.add('ACCOUNT', dict(cash=50.0, positions={'X': 5.0}, prices={'X': 10.0}, equity=100.0, as_of=1, open_orders=[]))
+        release.set()
+        self.assertFalse(await t)
+        self.assertEqual(l.events()[-1]['kind'], 'STALE')
+
+    async def test_b03_market_subject_forbids_primary_metric_and_universe(self):
+        l = Ledger()
+        self.addCleanup(l.close)
+        e = ResearchEngine(l, publish, {'market': noop})
+        with self.assertRaises(ValueError):
+            e.open(universe=['X', 'MARKET'], metric='x', sources=['primary'])
+        e.open(universe=['X', 'Y'], metric='x', sources=['primary'])
+        with self.assertRaises(ValueError):
+            e.admit(['MARKET'])
+        with self.assertRaises(ValueError):
+            e.ingest(obs('MARKET', 999, metric='x'))
+        self.assertTrue(e.ingest(obs('MARKET', 50, metric='breadth_7d_pct')))
+
+    async def test_b12_same_source_fork_replace_and_lenient_bad_types(self):
+        e, _ = self.make()
+        f0 = obs('X', 1)
+        e.ingest(f0)
+        e.ingest(obs('X', 2, t=1, fix=f0.id))
+        with self.assertRaises(ValueError):
+            e.ingest(obs('X', 3, t=2, fix=f0.id))
+
+        async def bad_types(ctx):
+            return Decision('publish', 'bad', evidence='not-a-list', target=[Target('X', 0.5)], why_better='x')  # type: ignore[arg-type]
+
+        e2, l2 = self.make(bad_types, lenient=True)
+        e2.ingest(obs('X', 1))
+        await e2.run(rounds=4)
+        self.assertTrue(any('rejected' in ev['data']['decision'] for ev in l2.events() if ev['kind'] == 'ROUND'))
+
+    async def test_b05_packet_prioritizes_core_and_skips_oversized_item(self):
+        e, l = self.make()
+        e.ingest(obs('X', '0.12', metric='x', t=0))
+        e.ingest(obs('Y', '0.05', metric='x', t=0))
+        e.ingest(Fact('news-huge', 'MARKET', 'news', 'H' * 900, 'primary', 'r', 2))
+        e.ingest(Fact('news-small', 'MARKET', 'news', 'short headline', 'primary', 'r', 1))
+        e.advance(2)
+        p = packet(l.view(), 1450)
+        ids = {f['id'] for f in p['evidence']}
+        self.assertTrue({'X:0.12:0:primary', 'Y:0.05:0:primary', 'news-small'} <= ids)
+        self.assertNotIn('news-huge', ids)
+        self.assertEqual(p['omitted'], 1)
+        self.assertLessEqual(len(encode(p).encode()), 1450)

@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
+import time
+import uuid
 
 CATALOG_URL = 'https://opencode.ai/zen/go/v1/models'
 SNAPSHOT = Path(__file__).resolve().parent.parent / 'configs' / 'model-catalog.json'
@@ -44,27 +45,46 @@ def refresh_cache(timeout=15):
     models = fetch_catalog(timeout=timeout)
     payload = {'source': CATALOG_URL, 'fetched_at': int(time.time()), 'models': models}
     CACHE.parent.mkdir(parents=True, exist_ok=True)
-    CACHE.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding='utf-8')
+    tmp = CACHE.with_name(f'{CACHE.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp')
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.replace(tmp, CACHE)
     return payload
+
+
+def _read_models(path: Path):
+    if not path.exists():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding='utf-8'))
+        if obj.get('models'):
+            return obj['models']
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def catalog():
     """Fresh cache first, then the bundled snapshot. Never hits the network."""
     for path in (CACHE, SNAPSHOT):
-        if path.exists():
-            try:
-                obj = json.loads(path.read_text(encoding='utf-8'))
-                if obj.get('models'):
-                    return obj['models']
-            except (OSError, ValueError):
-                continue
+        models = _read_models(path)
+        if models:
+            return models
     raise RuntimeError('model catalog unavailable; run python -m zhiheng.model_budget --refresh')
 
 
 def model_entry(model):
-    for m in catalog():
-        if m['id'] == model:
-            return m
+    # 若本地缓存未命中（旧缓存落后于仓内新模型），回退检查仓内 SNAPSHOT
+    found_any = False
+    for path in (CACHE, SNAPSHOT):
+        models = _read_models(path)
+        if not models:
+            continue
+        found_any = True
+        for m in models:
+            if m['id'] == model:
+                return m
+    if not found_any:
+        raise RuntimeError('model catalog unavailable; run python -m zhiheng.model_budget --refresh')
     raise ValueError(f'model {model!r} not in catalog; run python -m zhiheng.model_budget --refresh')
 
 
