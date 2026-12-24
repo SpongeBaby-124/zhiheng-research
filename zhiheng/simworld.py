@@ -206,7 +206,7 @@ def _serialize_worker_report(d: dict, max_len: int = 1000) -> str:
 
 
 def build_world(closes, universe, scenario=None, *, seed=42, strict_anon: bool = False,
-                macro_lag_days: int = 1, gnews_lag_days: int = 1, start_day: int | None = None):
+                macro_lag_days: int = 0, gnews_lag_days: int = 0, start_day: int | None = None):
     """按 scenario 篡改楚门的股市：深拷贝价格 -> shock/price_paths/假币 -> 剥离冲突旧闻 -> 合成新闻 -> 匿名化。"""
     from .worlddata import WorldData, _hits, _qvols
     scenario = scenario or {}

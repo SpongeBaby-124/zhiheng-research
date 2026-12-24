@@ -62,6 +62,8 @@ def main():
     ap.add_argument('--quant-proposal', action='store_true', help='向 AI 上下文注入纯量化参考提案与持仓论点台账')
     ap.add_argument('--max-names', type=int, default=None, help='可选：限制 AI 组合最大持仓标的数量')
     ap.add_argument('--sanitize-evidence', action='store_true', help='可选：自动清洗过期/非法 evidence ID 防止合法风控单被拒')
+    ap.add_argument('--macro-lag-days', type=int, default=0, help='宏观事实延后可见天数（默认 0=旧口径；防前视可显式传 1）')
+    ap.add_argument('--gnews-lag-days', type=int, default=0, help='Google News 事实延后可见天数（默认 0=旧口径；防前视可显式传 1）')
     a = ap.parse_args()
 
     uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
@@ -70,7 +72,9 @@ def main():
     scen = json.loads(scen_path.read_text(encoding='utf-8')) if scen_path else {}
     start = int(datetime.strptime(a.start, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()) // 86400
     start_day = start + a.days_start   # 实际起跑日，--review-every 的复核节奏以它为基准
-    world, meta, closes, uni = build_world(closes, uni, scen, seed=11, strict_anon=a.strict_anon, start_day=start_day)
+    world, meta, closes, uni = build_world(closes, uni, scen, seed=11, strict_anon=a.strict_anon, start_day=start_day,
+                                              macro_lag_days=a.macro_lag_days, gnews_lag_days=a.gnews_lag_days)
+    meta = dict(meta, macro_lag_days=a.macro_lag_days, gnews_lag_days=a.gnews_lag_days)
     instr = load_prompt(a.prompt) if a.prompt else PLANNER_INSTRUCTIONS
     agent = make_agent(a.model, base_url=a.base_url, instructions=instr)
     worker = None if a.no_worker else make_worker(a.model, base_url=a.base_url)
@@ -107,7 +111,8 @@ def main():
             json.dumps(dict(prompt=a.prompt or 'default', weight_mode=a.weight_mode, weight_band=a.weight_band,
                             no_trade_zone=a.no_trade_zone, quant_proposal=a.quant_proposal,
                             max_names=a.max_names, sanitize_evidence=a.sanitize_evidence,
-                            strict_anon=a.strict_anon),
+                            strict_anon=a.strict_anon, macro_lag_days=a.macro_lag_days,
+                            gnews_lag_days=a.gnews_lag_days),
                        ensure_ascii=False, indent=1),
             encoding='utf-8',
         )

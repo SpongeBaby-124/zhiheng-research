@@ -194,10 +194,12 @@ class AnonymizationAndSimWorldAuditTests(unittest.TestCase):
                 ),
                 strict_anon=True,
                 start_day=d0,
+                macro_lag_days=1,
+                gnews_lag_days=1,
             )
         # 1) 原始入参绝不被原地修改
         self.assertEqual(json.dumps(orig_closes, sort_keys=True), snap)
-        # 2) 默认 macro_lag_days=1, gnews_lag_days=1：d0+2 的宏观值在 d0+2 当日不可见，d0+3 才可见
+        # 2) 显式 macro_lag_days=1, gnews_lag_days=1（build_world 默认 0 兼容旧口径）：d0+2 的宏观值在 d0+2 当日不可见，d0+3 才可见
         f_day2 = world.facts(d0 + 2, (d0 + 3) * 24)
         self.assertFalse(any(f['metric'] == 'macro_sp500' for f in f_day2))
         f_day3 = world.facts(d0 + 3, (d0 + 4) * 24)
