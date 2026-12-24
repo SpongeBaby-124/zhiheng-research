@@ -8,10 +8,12 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+import uuid
 
 DAY_MS = 86_400_000
 _INTERVAL_MS = {'1d': DAY_MS, '4h': 4 * 3_600_000, '1h': 3_600_000}
@@ -59,16 +61,16 @@ class BinanceSpotPublic:
         target.parent.mkdir(parents=True, exist_ok=True)
         body = json.dumps(response, separators=(',', ':'), sort_keys=True)
         payload = dict(meta=meta, sha256=sha256(body.encode()).hexdigest(), response=response)
-        tmp = target.with_suffix('.tmp')
+        tmp = target.with_name(f'{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp')
         tmp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding='utf-8')
-        tmp.replace(target)
+        os.replace(tmp, target)
         return rel.as_posix()
 
     # ---------- market data ----------
     def closed_klines(self, symbol, *, interval='1d', window=7, now_ms=None):
         if interval not in _INTERVAL_MS:
             raise BinanceError(f'unsupported interval: {interval}')
-        if not isinstance(window, int) or window < 1:
+        if isinstance(window, bool) or not isinstance(window, int) or window < 1:
             raise BinanceError('window must be a positive integer')
         step = _INTERVAL_MS[interval]
         now_ms = int(now_ms if now_ms is not None else self.clock() * 1000)
@@ -112,11 +114,14 @@ def recompute_window_return(raw_path):
     rows = payload['response']
     body = json.dumps(rows, separators=(',', ':'), sort_keys=True)
     digest = sha256(body.encode()).hexdigest()
-    if payload.get('sha256') and digest != payload['sha256']:
+    stored_sha = payload.get('sha256')
+    if not isinstance(stored_sha, str) or not stored_sha.strip() or digest != stored_sha:
         raise BinanceError('raw response digest mismatch')
     meta = payload.get('meta') or {}
     if len(rows) != int(meta.get('window', 0)) + 1:
         raise BinanceError('raw response row count does not match window')
     first, last = _decimal(rows[0][4]), _decimal(rows[-1][4])
+    if first <= 0 or last <= 0:
+        raise BinanceError('raw response non-positive close')
     value = (last / first - 1).quantize(QUANT)
     return dict(meta=meta, first_close=str(first), last_close=str(last), value=value)

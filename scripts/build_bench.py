@@ -22,7 +22,7 @@ import statistics as st
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evaluate_survivorship_free import load_series, build_pit  # noqa: E402
+from evaluate_survivorship_free import DELIST_LOSS, load_series, build_pit  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / 'bench'
@@ -52,16 +52,17 @@ def build_item(d, pit, data):
         c = sc['close']
         if i < 7:
             continue
-        L = min(30, i)
-        ret1 = c[i] / c[i - 1] - 1
-        ret7 = c[i] / c[i - 7] - 1
-        ret30 = c[i] / c[i - L] - 1
-        lr = [math.log(c[j] / c[j - 1]) for j in range(max(1, i - L + 1), i + 1)]
+        ret1 = (c[i] / c[i - 1] - 1) if (i >= 1 and (d - date.fromisoformat(sc['dates'][i - 1])).days == 1 and c[i - 1] > 0) else None
+        ret7 = (c[i] / c[i - 7] - 1) if (i >= 7 and (d - date.fromisoformat(sc['dates'][i - 7])).days == 7 and c[i - 7] > 0) else None
+        ret30 = (c[i] / c[i - 30] - 1) if (i >= 30 and (d - date.fromisoformat(sc['dates'][i - 30])).days == 30 and c[i - 30] > 0) else None
+        win_start = max(0, i - 29)
+        lr = [math.log(c[j] / c[j - 1]) for j in range(max(1, win_start), i + 1)
+              if (date.fromisoformat(sc['dates'][j]) - date.fromisoformat(sc['dates'][j - 1])).days == 1 and c[j - 1] > 0]
         vol30 = st.pstdev(lr) * 100 if len(lr) > 1 else 0.0
         q30 = pit[s][ds][0]
         q7 = sum(sc['qvol'][i - 6:i + 1])
-        hi30 = max(c[i - L + 1:i + 1])
-        lo30 = min(c[i - L + 1:i + 1])
+        hi30 = max(c[win_start:i + 1])
+        lo30 = min(c[win_start:i + 1])
         feats[s] = dict(
             ret_1d_pct=pct(ret1), ret_7d_pct=pct(ret7), ret_30d_pct=pct(ret30),
             vol_30d_pct=round(vol30, 2),
@@ -72,14 +73,17 @@ def build_item(d, pit, data):
             last_close=round(c[i], 6),
         )
         if e in sc['idx'] and x in sc['idx']:
-            labels[s] = dict(fwd7_pct=pct(c[sc['idx'][x]] / c[sc['idx'][e]] - 1), truncated=False)
+            labels[s] = dict(fwd7_pct=pct(c[sc['idx'][x]] / c[sc['idx'][e]] - 1), truncated=False, delisted=False)
         elif e in sc['idx']:
-            # delisted/suspended within the hold: freeze at last known close
+            # 持有期退市：与 evaluate_survivorship_free 统一口径，按 DELIST_LOSS 折价；中间停牌按最后可见价
             idxs = [j for dd, j in sc['idx'].items() if e <= dd <= x]
             last_i = max(idxs)
-            labels[s] = dict(fwd7_pct=pct(c[last_i] / c[sc['idx'][e]] - 1), truncated=True)
+            is_delisted = x > sc['dates'][-1]
+            mult = (1.0 - DELIST_LOSS) if is_delisted else 1.0
+            labels[s] = dict(fwd7_pct=pct((c[last_i] / c[sc['idx'][e]]) * mult - 1), truncated=True, delisted=is_delisted)
         else:
-            labels[s] = dict(fwd7_pct=None, truncated=True)
+            is_delisted = x > sc['dates'][-1]
+            labels[s] = dict(fwd7_pct=(pct(-DELIST_LOSS) if is_delisted else None), truncated=True, delisted=is_delisted)
     if len(feats) < TOP_N:
         return None, None
     btc = data.get('BTCUSDT')
@@ -101,12 +105,16 @@ def build_item(d, pit, data):
         "Candidates (top 15 USDT pairs by trailing 30-day quote volume; all numbers from data up to the close):",
         "symbol | ret_1d% | ret_7d% | ret_30d% | vol_30d%(daily) | qvol30($M) | qvol7d/30d-avg | dd_from_30d_high% | up_from_30d_low% | last_close",
     ]
+    def fmt(v, n=2, sign=False):
+        if v is None:
+            return 'n/a'
+        return f'{v:+.{n}f}' if sign else f'{v:.{n}f}'
     for s in U:
         f = feats[s]
         lines.append(
-            f"{s} | {f['ret_1d_pct']:+.2f} | {f['ret_7d_pct']:+.2f} | {f['ret_30d_pct']:+.2f} | "
-            f"{f['vol_30d_pct']:.2f} | {f['qvol30_musd']:.1f} | {f['qvol_7d_vs_30d_avg']:.2f} | "
-            f"{f['dd_from_30d_high_pct']:+.2f} | {f['up_from_30d_low_pct']:+.2f} | {f['last_close']}")
+            f"{s} | {fmt(f['ret_1d_pct'], sign=True)} | {fmt(f['ret_7d_pct'], sign=True)} | {fmt(f['ret_30d_pct'], sign=True)} | "
+            f"{fmt(f['vol_30d_pct'])} | {fmt(f['qvol30_musd'], 1)} | {fmt(f['qvol_7d_vs_30d_avg'])} | "
+            f"{fmt(f['dd_from_30d_high_pct'], sign=True)} | {fmt(f['up_from_30d_low_pct'], sign=True)} | {f['last_close']}")
     lines += [
         "",
         "Answer with a single JSON object and nothing else, exactly this shape:",
@@ -116,9 +124,14 @@ def build_item(d, pit, data):
     item = dict(id=ds, as_of=ds, split='blind' if ds >= BLIND_FROM else 'open_book',
                 prompt=prompt, universe=U, features=feats, context=btc_ctx,
                 labels_file='labels.jsonl')
+    # 使用全精度 pit[s][ds][1] 并严格按字母序 tie-break
+    ranked_desc = sorted(U, key=lambda s: (-pit[s][ds][1], s))
+    ranked_asc = sorted(U, key=lambda s: (pit[s][ds][1], s))
     label = dict(id=ds, entry=e, exit=x, fwd7={s: labels[s]['fwd7_pct'] for s in U},
-                 truncated=[s for s in U if labels[s]['truncated']], top1_by_ret7d=max(U, key=lambda s: feats[s]['ret_7d_pct']),
-                 bottom1_by_ret7d=min(U, key=lambda s: feats[s]['ret_7d_pct']))
+                 truncated=[s for s in U if labels[s]['truncated']],
+                 delisted=[s for s in U if labels[s]['delisted']],
+                 top1_by_ret7d=ranked_desc[0],
+                 bottom1_by_ret7d=ranked_asc[0])
     return item, label
 
 
@@ -150,7 +163,8 @@ def main():
     )
     (BENCH / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding='utf-8')
     print(json.dumps({k: v for k, v in manifest.items() if k != 'files'}, ensure_ascii=False))
-    print(ip.read_text(encoding='utf-8').splitlines()[0][:400])
+    if items:
+        print(ip.read_text(encoding='utf-8').splitlines()[0][:400])
 
 
 if __name__ == '__main__':

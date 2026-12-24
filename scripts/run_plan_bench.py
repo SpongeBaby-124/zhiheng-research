@@ -39,13 +39,16 @@ def check_ticket_fields(t: Ticket):
     return errs
 
 
-def score(item, decision: Decision, cmp: dict, engine_ok: bool):
+def score(item, decision: Decision | None, cmp: dict, engine_ok: bool, engine_err: str | None = None):
     exp = item['expect']
     gaps = exp['gaps']
     out = dict(id=item['id'], stage=item['stage'], expect_action=exp['action'],
-               action=decision.action, passed=False, issues=[])
-    if not engine_ok:
-        out['issues'].append('engine_reject')
+               action=(decision.action if decision is not None else None), passed=False, issues=[])
+    if engine_ok is not True:
+        out['issues'].append(f'engine_reject:{engine_err}' if engine_err else 'engine_reject')
+    if decision is None:
+        out['issues'].append('planner_exception')
+        return out
     if decision.action != exp['action']:
         out['issues'].append(f"action {decision.action} != {exp['action']}")
     if exp['action'] == 'publish':
@@ -53,6 +56,14 @@ def score(item, decision: Decision, cmp: dict, engine_ok: bool):
             out['issues'].append('compare_mismatch')
         if decision.add:
             out['issues'].append('tickets_on_publish')
+        if decision.cancel:
+            out['issues'].append('cancel_on_publish')
+        # 校验 publish 目标合法性：若预期产出优选标的，目标不得非法或空清仓
+        tg = list(decision.target or [])
+        if exp.get('selected') and tg:
+            tg_syms = {t.symbol for t in tg}
+            if exp['selected'] not in tg_syms:
+                out['issues'].append(f"target_missing_selected:{exp['selected']}")
         out['selected'] = cmp.get('selected')
     else:
         if not decision.add:
@@ -79,32 +90,42 @@ def score(item, decision: Decision, cmp: dict, engine_ok: bool):
     return out
 
 
-async def run(items, planner, budget=1_000_000):
+async def run(items, planner, budget=1_000_000, *, timeout: float = 120.0):
     async def noop(ticket, report):
         return None
     rows = []
     for item in items:
         log = Ledger()
-        engine = ResearchEngine(log, planner, {'market': noop, 'coverage': noop, 'disclosure': noop},
-                                slots=1, timeout=30, context_bytes=budget)
-        engine.open(universe=item['mandate']['universe'], metric=item['mandate']['metric'],
-                    sources=item['mandate']['sources'], tick=item['tick'])
-        engine.advance(item['tick'])
-        for f in item['facts']:
-            engine.ingest(Fact(f['id'], f['subject'], f['metric'], f['value'], f['source'],
-                               f['ref'], f['available'], f['expires'], f.get('replaces')))
-        view = log.view()
-        ctx = packet(view, budget)
-        decision = await planner(ctx)
-        engine_ok = True
         try:
-            engine._check(decision, view)
-        except Exception as exc:  # planner produced something the engine would reject
-            engine_ok = f'{type(exc).__name__}: {str(exc)[:200]}'
-        row = score(item, decision, compare(view), engine_ok)
-        row['decision'] = asdict(decision)
-        rows.append(row)
-        log.close()
+            engine = ResearchEngine(log, planner, {'market': noop, 'coverage': noop, 'disclosure': noop},
+                                    slots=1, timeout=30, context_bytes=budget)
+            engine.open(universe=item['mandate']['universe'], metric=item['mandate']['metric'],
+                        sources=item['mandate']['sources'], tick=item['tick'])
+            engine.advance(item['tick'])
+            for f in item['facts']:
+                engine.ingest(Fact(f['id'], f['subject'], f['metric'], f['value'], f['source'],
+                                   f['ref'], f['available'], f['expires'], f.get('replaces')))
+            view = log.view()
+            ctx = packet(view, budget)
+            decision = None
+            engine_ok = False
+            engine_err = None
+            try:
+                decision = await asyncio.wait_for(planner(ctx), timeout)
+            except Exception as exc:
+                engine_err = f'planner_error:{type(exc).__name__}:{str(exc)[:200]}'
+            if decision is not None:
+                try:
+                    engine._check(decision, view)
+                    engine_ok = True
+                except Exception as exc:  # planner produced something the engine would reject
+                    engine_ok = False
+                    engine_err = f'{type(exc).__name__}: {str(exc)[:200]}'
+            row = score(item, decision, compare(view), engine_ok, engine_err)
+            row['decision'] = asdict(decision) if decision is not None else None
+            rows.append(row)
+        finally:
+            log.close()
     return rows
 
 
@@ -123,7 +144,10 @@ def summarize(rows):
 
 
 async def main_async(a):
-    items = [json.loads(l) for l in (ROOT / a.items).read_text(encoding='utf-8').splitlines() if l.strip()]
+    items_path = Path(a.items)
+    if not items_path.exists():
+        items_path = ROOT / items_path
+    items = [json.loads(l) for l in items_path.read_text(encoding='utf-8').splitlines() if l.strip()]
     if a.limit:
         items = items[:a.limit]
     if a.planner == 'policy':
@@ -137,7 +161,11 @@ async def main_async(a):
         name = a.model
     rows = await run(items, planner)
     out = dict(planner=name, summary=summarize(rows), rows=rows)
-    Path(a.out).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding='utf-8')
+    out_path = Path(a.out)
+    if not out_path.is_absolute():
+        out_path = ROOT / out_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding='utf-8')
     print(json.dumps(out['summary'], ensure_ascii=False, indent=1))
     bad = [r for r in rows if not r['passed']]
     for r in bad[:10]:

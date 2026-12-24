@@ -28,22 +28,34 @@ DEFAULT_MODELS = 'deepseek-v4.1-flash,deepseek-v4-pro,kimi-k3,glm-5.3,qwen3.8-ma
 
 
 def parse_decision(text):
-    """Extract the first JSON object; return (pick, confidence, reason)."""
+    """Extract the first valid JSON object; return (pick, confidence, reason)."""
     if not text:
         return None, None, None
-    cand = text
+    obj = None
     fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.S)
     if fenced:
-        cand = fenced.group(1)
-    else:
-        start = text.find('{')
-        end = text.rfind('}')
-        if start >= 0 and end > start:
-            cand = text[start:end + 1]
-    try:
-        obj = json.loads(cand)
-    except Exception:
-        return None, None, None
+        try:
+            cand = json.loads(fenced.group(1))
+            if isinstance(cand, dict):
+                obj = cand
+        except Exception:
+            obj = None
+    if obj is None:
+        # 用 raw_decode 逐个尝试提取首个完整 JSON 对象，避免正文含多个 {...} 跨块截取失败
+        dec = json.JSONDecoder()
+        pos = 0
+        while True:
+            idx = text.find('{', pos)
+            if idx < 0:
+                break
+            try:
+                cand, _ = dec.raw_decode(text, idx)
+                if isinstance(cand, dict):
+                    obj = cand
+                    break
+            except Exception:
+                pass
+            pos = idx + 1
     if not isinstance(obj, dict):
         return None, None, None
     pick = obj.get('pick')
@@ -53,10 +65,14 @@ def parse_decision(text):
         pick = pick.strip().upper().replace(' ', '')
     if not isinstance(pick, str):
         pick = None
-    try:
-        conf = int(conf)
-    except Exception:
+    if isinstance(conf, bool):
         conf = None
+    else:
+        try:
+            c_int = int(conf)
+            conf = c_int if 0 <= c_int <= 100 else None
+        except Exception:
+            conf = None
     if not isinstance(reason, str):
         reason = None
     return pick, conf, reason
@@ -81,7 +97,9 @@ async def _get_params(model, params_lock=None):
 
 async def call_model(client, model, item, timeout, retries, api_model=None, params_lock=None):
     last_err = None
-    for attempt in range(retries):
+    param_drops = 0
+    attempt = 0
+    while attempt < retries:
         t0 = time.monotonic()
         params = await _get_params(model, params_lock)
         try:
@@ -111,22 +129,30 @@ async def call_model(client, model, item, timeout, retries, api_model=None, para
                         error=None)
         except Exception as exc:
             msg = str(exc)
-            # Some models reject reasoning_effort/temperature: drop the offending key and retry.
-            if any(k in msg for k in ('reasoning_effort', 'temperature')) and len(params) > 1:
+            last_err = f'{type(exc).__name__}: {msg[:300]}'
+            # 仅删除错误信息中明确提到的且仍在 PARAMS 中的字段；若已被并发协程删掉则直接按最新参数重试，绝不误删 temperature=0
+            mentioned = [k for k in ('reasoning_effort', 'temperature') if k in msg]
+            if mentioned and len(params) > 1 and param_drops < 3:
                 async def _drop():
-                    bad = [k for k in ('reasoning_effort', 'temperature') if k in msg and k in PARAMS[model]]
-                    if not bad:
-                        bad = ['reasoning_effort'] if 'reasoning_effort' in PARAMS[model] else ['temperature']
-                    for k in bad:
-                        PARAMS[model].pop(k, None)
+                    changed = False
+                    for k in mentioned:
+                        if k in PARAMS[model]:
+                            PARAMS[model].pop(k, None)
+                            changed = True
+                    # 若当前协程用了旧参数（该 key 在 params 里但已被其他协程从 PARAMS 删掉），直接重跑不误删其他字段
+                    stale_param = any(k in params and k not in PARAMS[model] for k in mentioned)
+                    return changed or stale_param
                 if params_lock is not None:
                     async with params_lock:
-                        await _drop()
+                        should_retry = await _drop()
                 else:
-                    await _drop()
-                continue
-            last_err = f'{type(exc).__name__}: {msg[:300]}'
-            await asyncio.sleep(min(20, 2 * (attempt + 1) ** 2))
+                    should_retry = await _drop()
+                if should_retry:
+                    param_drops += 1
+                    continue
+            attempt += 1
+            if attempt < retries:
+                await asyncio.sleep(min(20, 2 * (attempt ** 2)))
     return dict(model=model, id=item['id'], split=item['split'], pick=None, raw_pick=None, valid=False,
                 confidence=None, reason=None, content=None, latency_s=None, usage=None, error=last_err)
 
@@ -155,12 +181,14 @@ async def main():
         models.append(lab); remote[lab] = rid or lab
 
     out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if out_path.exists():
         for line in out_path.read_text(encoding='utf-8').splitlines():
             try:
                 r = json.loads(line)
-                if r.get('pick') is not None:
+                # 只要无 API 报错（含模型返回非法币种 valid=False），断点续跑即视为已作答不无限重跑
+                if not r.get('error'):
                     done.add((r['model'], r['id']))
             except Exception:
                 continue
@@ -195,9 +223,12 @@ async def main():
             if completed % 25 == 0 or completed == len(tasks):
                 print(f'{completed}/{len(tasks)} elapsed={time.monotonic()-t0:.0f}s failed={failed}', flush=True)
 
-    for chunk_start in range(0, len(tasks), 250):
-        chunk = tasks[chunk_start:chunk_start + 250]
-        await asyncio.gather(*[run_one(m, it) for m, it in chunk])
+    try:
+        for chunk_start in range(0, len(tasks), 250):
+            chunk = tasks[chunk_start:chunk_start + 250]
+            await asyncio.gather(*[run_one(m, it) for m, it in chunk])
+    finally:
+        await asyncio.gather(*(c.close() for c in clients.values() if hasattr(c, 'close')), return_exceptions=True)
     print(f'DONE completed={completed} failed={failed} in {time.monotonic()-t0:.0f}s', flush=True)
 
 

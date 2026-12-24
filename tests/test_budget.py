@@ -1,10 +1,21 @@
+from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 from zhiheng import model_budget
 from zhiheng.runner import validate_config
 
 
 class BudgetTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._cache = Path(self._tmp.name) / 'models.json'
+        self._patch = mock.patch.object(model_budget, 'CACHE', self._cache)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+
     def test_budget_is_derived_from_model_window(self):
         b = model_budget.context_budget('deepseek-v4.1-flash')
         self.assertEqual(b['context_tokens'], 1_000_000)
@@ -26,11 +37,18 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             model_budget.context_budget('no-such-model')
 
-    def test_bad_fraction_rejected(self):
+    def test_bad_fraction_and_bool_rejected(self):
         with self.assertRaises(ValueError):
             model_budget.context_budget('deepseek-v4.1-flash', fraction=0)
         with self.assertRaises(ValueError):
             model_budget.context_budget('deepseek-v4.1-flash', fraction=1.5)
+        with self.assertRaises(ValueError):
+            model_budget.context_budget('deepseek-v4.1-flash', fraction=True)
+
+    def test_corrupted_cache_falls_back_gracefully(self):
+        self._cache.write_text('{not valid json', encoding='utf-8')
+        b = model_budget.context_budget('deepseek-v4.1-flash')
+        self.assertEqual(b['context_tokens'], 1_000_000)
 
     def test_config_requires_model_and_forbids_fixed_bytes(self):
         base = dict(universe=['A'], metric='m', sources=['s'], window_days=7, interval='1d')

@@ -14,14 +14,25 @@ class ExecutionRole:
         self.catalog = {k: dict(v) for k,v in catalog.items()}; self.choose = choose
 
     async def __call__(self, ticket, report):
-        options=self.catalog[ticket['skill']]
-        names=sorted(options)
-        if not names: raise ValueError('no available financial reader')
-        if len(names)==1: name=names[0]
-        elif self.choose is None: raise ValueError('multiple readers require a selector')
-        else: name=(await self.choose({'ticket':ticket, 'allowed_readers':names})).name
-        if name not in options: raise ValueError('reader not allowed for this ticket')
-        return await options[name](ticket,report)
+        skill = ticket.get('skill') if isinstance(ticket, dict) else None
+        if skill not in self.catalog:
+            raise ValueError(f'unsupported reader skill: {skill}')
+        options = self.catalog[skill]
+        names = sorted(options)
+        if not names:
+            raise ValueError('no available financial reader')
+        if len(names) == 1:
+            name = names[0]
+        elif self.choose is None:
+            raise ValueError('multiple readers require a selector')
+        else:
+            choice = await self.choose({'ticket': ticket, 'allowed_readers': names})
+            if not isinstance(choice, ReaderChoice) or not isinstance(choice.name, str):
+                raise ValueError('invalid reader choice')
+            name = choice.name
+        if name not in options:
+            raise ValueError('reader not allowed for this ticket')
+        return await options[name](ticket, report)
 
 
 def pydantic_selector(model):

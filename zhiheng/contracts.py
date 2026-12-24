@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 import json
+import math
 from typing import Literal, Protocol
 
 Skill = Literal['disclosure', 'market', 'coverage']
@@ -58,17 +59,22 @@ class Fact:
         # 'MARKET' is the sentinel subject for market-wide facts (macro/fng/tvl/stablecoin)
         if (self.subject not in cfg['universe'] and self.subject != 'MARKET') or self.source not in cfg['sources']:
             raise ValueError('fact outside mandate')
+        if self.subject == 'MARKET' and self.metric == cfg['metric']:
+            raise ValueError('MARKET cannot hold ranking metric')
         for s in (self.id, self.metric, self.value, self.source, self.ref):
             if not isinstance(s, str) or not s.strip() or len(s) > 1024:
                 raise ValueError('invalid fact field')
+        if self.replaces is not None and (not isinstance(self.replaces, str) or not self.replaces.strip() or len(self.replaces) > 1024):
+            raise ValueError('invalid replaces field')
         if type(self.available) is not int or (self.expires is not None and
                 (type(self.expires) is not int or self.expires <= self.available)):
             raise ValueError('invalid evidence time interval')
         if self.metric == cfg['metric']:
             try:
-                if not Decimal(self.value).is_finite():
+                val = Decimal(self.value)
+                if not val.is_finite() or not math.isfinite(float(val)):
                     raise ValueError('nonfinite metric')
-            except InvalidOperation as exc:
+            except (InvalidOperation, OverflowError) as exc:
                 raise ValueError('invalid comparable metric') from exc
 
 

@@ -5,6 +5,8 @@ broker（清仓残渣、按比例缩放）、匿名化泄漏、worker 读到被�
 R5 D 组「决策账户 === 执行账户」与清仓日、评估脚本的手续费/退市/HAC/并列秩、CLI 时钟单调等。
 """
 import asyncio
+from contextlib import contextmanager
+import importlib
 import json
 import math
 import random
@@ -19,7 +21,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / 'scripts'
-sys.path.insert(0, str(SCRIPTS))
 
 from zhiheng.broker import compute_orders
 from zhiheng.cli import cmd_advance
@@ -34,6 +35,25 @@ from zhiheng.worlddata import WorldData
 
 DAY_S = 86400
 START = 20000   # 模拟起始日（真实日期量级，避免负时间戳在 Windows 上报错）
+
+
+@contextmanager
+def _scripts_on_path():
+    """临时将 scripts/ 加入 sys.path，退出即恢复，避免全局污染测试进程。"""
+    s = str(SCRIPTS)
+    added = s not in sys.path
+    if added:
+        sys.path.insert(0, s)
+    try:
+        yield
+    finally:
+        if added and s in sys.path:
+            sys.path.remove(s)
+
+
+def _import_script(name: str):
+    with _scripts_on_path():
+        return importlib.import_module(name)
 
 
 def fact(subject, value, *, t=0, src='primary'):
@@ -181,18 +201,24 @@ class SimWorldTests(unittest.TestCase):
         self.assertTrue(seen)
         self.assertTrue(all('btc_pct' not in b for b in seen))
 
-    def test_partial_fill_remainder_is_carried_over(self):
+    def test_partial_fill_remainder_is_carried_over_and_conserves_value(self):
         calls = []
 
         async def planner(ctx):
-            calls.append((ctx['as_of'], ctx['account']['open_orders']))
+            calls.append((ctx['as_of'], ctx['account']['open_orders'], dict(ctx['account'])))
             if len(calls) == 1:
                 return Decision('publish', '建仓', target=[Target('AAAUSDT', 0.5)], why_better='建仓')
             return Decision('wait', '观望')
         closes = {'AAAUSDT': {d: '100' for d in range(START - 15, START + 10)}}
-        self._run(closes, planner, days=3, fill_ratio=0.5)
+        out = self._run(closes, planner, days=3, fill_ratio=0.5, init_cash=1000.0)
         self.assertGreaterEqual(len(calls), 2)
         self.assertTrue(calls[1][1], '未成交余量应顺延为挂单，而不是被丢弃')
+        # 校验资金守恒：恒定价格下现金 + 持仓市值 + 累计手续费 === 初始资金
+        last_acct = calls[-1][2]
+        total_fees = sum(f['fee'] for f in out['fills'])
+        pos_val = sum(q * 100.0 for q in last_acct['positions'].values())
+        self.assertAlmostEqual(last_acct['cash'] + pos_val + total_fees, 1000.0, places=2)
+        self.assertAlmostEqual(last_acct['equity'], last_acct['cash'] + pos_val, places=4)
 
     def test_worker_cannot_read_replaced_facts(self):
         results = {}
@@ -218,7 +244,13 @@ class SimWorldTests(unittest.TestCase):
             if ctx['as_of'] == (START + 3) * 24 and not ctx['jobs']:
                 return Decision('work', '核实', add=[Ticket('t1', 'disclosure', 'AAAUSDT', 'q', 'a')])
             return Decision('wait', '观望')
-        self._run(make_closes(['AAAUSDT']), planner, days=3, worker=worker_factory)
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run(make_closes(['AAAUSDT']), planner, days=3, worker=worker_factory, log_dir=tmp)
+            # 确认 old_id 确实曾入账，避免因 ID 拼错导致误过测试
+            events = [json.loads(line) for line in (Path(tmp) / 'ledger.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+            fact_ids = {ev['data']['id'] for ev in events if ev['kind'] == 'FACT'}
+            self.assertIn(results['old_id'], fact_ids)
+            self.assertIn(results['new_id'], fact_ids)
         self.assertIn('error', results['old'])
         self.assertEqual(results['new']['id'], results['new_id'])
 
@@ -250,7 +282,8 @@ class CliTests(unittest.TestCase):
 
 class EvaluationScriptTests(unittest.TestCase):
     def test_switch_cost_is_single_sided_for_cash(self):
-        import score_bench, compare_v1_v2
+        score_bench = _import_script('score_bench')
+        compare_v1_v2 = _import_script('compare_v1_v2')
         for mod in (score_bench, compare_v1_v2):
             fee = mod.FEE
             self.assertEqual(mod.switch_cost(None, 'A'), fee)
@@ -259,7 +292,7 @@ class EvaluationScriptTests(unittest.TestCase):
             self.assertEqual(mod.switch_cost('A', 'A'), 0.0)
 
     def test_run_strategy_charges_cash_transitions_once(self):
-        import score_bench
+        score_bench = _import_script('score_bench')
         labels = [dict(id=f'2025-01-0{i}', fwd7={'A': 10.0, 'B': 0.0}) for i in (1, 2, 3)]
         picks = iter(['A', 'CASH', 'B'])
         rows = score_bench.run_strategy(labels, lambda lb: next(picks))
@@ -269,7 +302,7 @@ class EvaluationScriptTests(unittest.TestCase):
         self.assertAlmostEqual(rows[2]['ret'], 0.0 - fee)
 
     def test_survivorship_sim_has_no_free_rebalance_and_charges_delisting(self):
-        import evaluate_survivorship_free as sf
+        sf = _import_script('evaluate_survivorship_free')
         dates = [date(2025, 1, 1) + timedelta(days=i) for i in range(10)]
 
         def series(closes, start=0):
@@ -292,7 +325,7 @@ class EvaluationScriptTests(unittest.TestCase):
         self.assertTrue(events)
 
     def test_hac_t_is_smaller_than_naive_on_overlapping_windows(self):
-        import evaluate_real_data as er
+        er = _import_script('evaluate_real_data')
         rnd = random.Random(1)
         noise = [rnd.gauss(0, 1) for _ in range(400)]
         xs = [0.15 + sum(noise[i:i + 7]) / 7 for i in range(390)]   # 7 日重叠窗口，自相关很强
@@ -304,8 +337,8 @@ class EvaluationScriptTests(unittest.TestCase):
                                round(st.mean([0.01, 0.02, -0.01]) / st.stdev([0.01, 0.02, -0.01]) * math.sqrt(365), 2))
 
     def test_ic_scan_spearman_handles_ties_like_reference(self):
-        import evaluate_real_data as er
-        import ic_scan_all
+        er = _import_script('evaluate_real_data')
+        ic_scan_all = _import_script('ic_scan_all')
         x, y = [1, 1, 2, 3, 3], [1, 2, 3, 4, 5]
         self.assertAlmostEqual(ic_scan_all.spearman(x, y), er._spearman(x, y))
 
@@ -355,7 +388,7 @@ def build_run_dir(tmp, init_cash=1000.0):
 
 class R5Tests(unittest.TestCase):
     def test_d_group_uses_its_own_account_and_clears_with_a(self):
-        import r5_experiment as r5
+        r5 = _import_script('r5_experiment')
         payloads = []
 
         class FakeAgent:
@@ -392,7 +425,7 @@ class R5Tests(unittest.TestCase):
 
 class AblationTests(unittest.TestCase):
     def test_uses_init_cash_and_cross_symbol_ret7d(self):
-        import ablation_report as ab
+        ab = _import_script('ablation_report')
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = build_run_dir(Path(tmp), init_cash=500.0)
             rep = ab.build_report(run_dir)
@@ -415,8 +448,8 @@ class LedgerCacheAndCleanupTests(unittest.TestCase):
         log.add('FACT', dict(id='f1', subject='X', metric='x', value='1', source='p', ref='r', available=10))
         log.add('TICKET', dict(key='k', skill='market', subject='X', question='q', acceptance='a', requires=[]))
         log.add('STATE', dict(key='k', state='done'))
-        log.add('PLAN', dict(status='model_optimal', selected='X', ranked=[]))
-        log.add('ACCOUNT', dict(cash=100.0, positions={}, prices={'X': 1.0}, equity=100.0, as_of=10))
+        log.add('PLAN', dict(status='model_optimal', selected='X', ranked=[dict(subject='X', value='1')]))
+        log.add('ACCOUNT', dict(cash=100.0, positions={'X': 2.0}, prices={'X': 1.0}, equity=102.0, as_of=10))
         log.add('UNIVERSE', dict(universe=['X', 'Y', 'Z']))
         log.add('CLOCK', dict(tick=20))
         log.add('ROUND', dict(base=1, context={}, decision=dict(action='wait', reason='ok', review_at=30)))
@@ -426,14 +459,18 @@ class LedgerCacheAndCleanupTests(unittest.TestCase):
         replayed = log.view(until=max_seq)
         self.assertEqual(cached, replayed)
 
-        # 修改返回视图不应污染内部缓存
+        # 修改返回视图（含嵌套 dict/list）均不应污染内部缓存（B11 深拷贝隔离回归）
         cached['tick'] = 99999
         cached['cfg']['universe'].append('BAD')
         cached['jobs']['k']['state'] = 'hacked'
+        cached['account']['positions']['X'] = 9999.0
+        cached['plans'][0]['ranked'].append(dict(subject='HACK', value='999'))
         fresh = log.view()
         self.assertEqual(fresh['tick'], 20)
         self.assertEqual(fresh['cfg']['universe'], ['X', 'Y', 'Z'])
         self.assertEqual(fresh['jobs']['k']['state'], 'done')
+        self.assertEqual(fresh['account']['positions']['X'], 2.0)
+        self.assertEqual(len(fresh['plans'][0]['ranked']), 1)
 
         # 事务回滚应失效缓存
         with self.assertRaises(RuntimeError):
@@ -442,6 +479,10 @@ class LedgerCacheAndCleanupTests(unittest.TestCase):
                 _ = log.view()
                 raise RuntimeError('rollback')
         self.assertEqual(log.view()['tick'], 20)
+
+        # close() 幂等校验
+        log.close()
+        log.close()
 
     def test_rejected_decisions_separated_from_valid_count(self):
         calls = {'n': 0}

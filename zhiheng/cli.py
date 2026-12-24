@@ -123,6 +123,8 @@ def cmd_advance(args):
     log = Ledger(args.db)
     try:
         view = log.view()
+        if not view['cfg']:
+            raise SystemExit('no mandate in ledger; run or open a mandate first')
         target = int(args.tick)
         # 与 ResearchEngine.advance 同口径：时钟只能单调前进
         if target < view['tick']:

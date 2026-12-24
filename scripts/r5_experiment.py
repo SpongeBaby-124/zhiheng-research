@@ -19,6 +19,7 @@ import asyncio
 import copy
 import json
 import math
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +63,8 @@ def load_run(run_dir: Path):
             k, d = e['kind'], e['data']
             if k == 'OPEN':
                 universe = list(d['cfg']['universe'])
+            elif k == 'UNIVERSE':
+                universe = list(d['universe'])
             elif k == 'ACCOUNT':
                 acct[d['as_of'] // 24 - 1] = d
             elif k == 'FACT' and d.get('metric') == 'ret7d_closed':
@@ -103,7 +106,10 @@ def transform(mode, universe, ret7d, day, tg):
     if mode == 'rank_eq':
         tick = (day + 1) * 24
         syms = rank_top(universe, live_ret7d(ret7d, tick), n)
-        return [dict(symbol=s, weight=W / n) for s in syms]
+        if not syms:
+            return []
+        # 当可用标的数 m < n 时按 len(syms) 均分，保持 C 组总仓位严格等于 W
+        return [dict(symbol=s, weight=min(1.0, W / len(syms))) for s in syms]
     raise ValueError(mode)
 
 
@@ -122,11 +128,13 @@ class SimAccount:
         self.peak = float(init_cash)
 
     def settle(self, d, prices):
-        """结算今天到期的挂单（按当日收盘价成交，计 0.1% 手续费）。"""
+        """结算今天到期的挂单（按当日收盘价成交，缺价日顺延挂单，计 0.1% 手续费）。"""
         for ob in [x for x in self.pending if x['due_day'] == d]:
+            carry = []
             for o in ob['orders']:
                 s = o['symbol']
-                if s not in prices:
+                if s not in prices or prices[s] <= 0:
+                    carry.append(dict(o))
                     continue
                 px = prices[s]
                 q = o['qty']
@@ -156,6 +164,8 @@ class SimAccount:
                 self.fills.append(dict(day=d, date=_date_of(d), symbol=s, side=o['side'], qty=q,
                                        price=px, fee=round(f, 4)))
             self.pending.remove(ob)
+            if carry:
+                self.pending.append(dict(due_day=d + 1, orders=carry))
 
     def equity(self, prices):
         return round(self.cash + sum(q * prices.get(s, 0.0) for s, q in self.pos.items()), 6)
@@ -173,8 +183,10 @@ class SimAccount:
 
     def queue(self, d, target, prices, equity):
         res = compute_orders(target, self.snapshot(prices, equity=equity), fee=FEE)
-        self.queue_orders(d, res['orders'])
-        return res['orders']
+        if not res.get('errors'):
+            self.pending.clear()
+            self.queue_orders(d, res['orders'])
+        return res
 
     def mark(self, d, prices, equity):
         self.peak = max(self.peak, equity)
@@ -182,19 +194,28 @@ class SimAccount:
                                positions=dict(self.pos)))
 
 
+def _write_jsonl_atomic(path: Path, rows: list[dict]) -> None:
+    """原子写入 JSONL，防止长跑写盘中断导致文件半截损坏。"""
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
+    os.replace(tmp, path)
+
+
 def replay(acct, targets, init_cash, observer=None):
     """按 A 组账本里的逐日行情回放一个目标序列。observer(day, snap, target, orders) 仅用于统计。"""
     acc = SimAccount(init_cash)
+    broker_errors = []
     for d in sorted(acct):
         prices = {k: float(v) for k, v in (acct[d].get('prices') or {}).items()}
         acc.settle(d, prices)
         equity = acc.equity(prices)
         if d in targets:
             snap = acc.snapshot(prices, equity=equity)
-            orders = compute_orders(targets[d], snap, fee=FEE)['orders']
-            if observer:
-                observer(d, snap, targets[d], orders)
-            acc.queue_orders(d, orders)
+            ord_res = acc.queue(d, targets[d], prices, equity)
+            if ord_res.get('errors'):
+                broker_errors.append(dict(day=d, errors=list(ord_res['errors'])))
+            elif observer:
+                observer(d, snap, targets[d], ord_res['orders'])
         acc.mark(d, prices, equity)
     peak, mdd = init_cash, 0.0
     for x in acc.daily:
@@ -204,7 +225,7 @@ def replay(acct, targets, init_cash, observer=None):
     final = acc.daily[-1]['equity'] if acc.daily else init_cash
     return dict(final=round(final, 2), total_pct=round((final / init_cash - 1) * 100, 2),
                 mdd_pct=round(mdd * 100, 2), fees=round(acc.fees, 2), trades=acc.trades,
-                daily=acc.daily, fills=acc.fills)
+                broker_errors=broker_errors, daily=acc.daily, fills=acc.fills)
 
 
 def build_targets(ld, mode):
@@ -220,13 +241,29 @@ def assignment_block(S, W):
                              'action=publish；不派工单；evidence 只引用本轮已有 id。'))
 
 
-def validate_d(out, S, W):
+def validate_d(out, S, W, *, live_evidence: set[str] | None = None):
     errs = []
     action = getattr(out, 'action', None)
     tg = getattr(out, 'target', None) or []
     if action != 'publish':
         errs.append(f'action={action}')
-    pairs = [(getattr(t, 'symbol', None), float(getattr(t, 'weight', 0) or 0)) for t in tg]
+    if getattr(out, 'add', None) or getattr(out, 'cancel', None):
+        errs.append('work_batch_not_allowed')
+    why = getattr(out, 'why_better', None)
+    if tg and (not isinstance(why, str) or not why.strip() or len(why) > 2000):
+        errs.append('missing_why_better')
+    if live_evidence is not None:
+        ev = list(getattr(out, 'evidence', []) or [])
+        if any(not isinstance(x, str) or x not in live_evidence for x in ev):
+            errs.append('evidence_not_live_facts')
+    pairs = []
+    for t in tg:
+        sym = getattr(t, 'symbol', None)
+        w_raw = getattr(t, 'weight', None)
+        if isinstance(w_raw, bool) or not isinstance(w_raw, (int, float)) or not math.isfinite(float(w_raw)):
+            errs.append(f'non_finite_weight:{sym}')
+            continue
+        pairs.append((sym, float(w_raw)))
     syms = [s for s, _ in pairs]
     if len(set(syms)) != len(syms):
         errs.append('duplicate_symbol')
@@ -238,20 +275,27 @@ def validate_d(out, S, W):
         if w > 1.0 + 1e-9:
             errs.append(f'weight_above_1:{s}={w:.6f}')
     total = sum(w for _, w in pairs)
-    if abs(total - W) > SUM_TOL:
+    if not math.isfinite(total) or abs(total - W) > SUM_TOL:
         errs.append(f'sum_mismatch:{total:.4f}_vs_{W:.4f}')
     if errs:
         return dict(valid=False, errors=errs, raw=pairs)
     k = W / total if total > 0 else 1.0
     weights = [dict(symbol=s, weight=w * k) for s, w in pairs]
+    if any(x['weight'] < MIN_WEIGHT - 1e-9 or x['weight'] > 1.0 + 1e-9 for x in weights):
+        return dict(valid=False, errors=['scaled_weight_out_of_bounds'], raw=pairs)
     return dict(valid=True, errors=[], target=weights, scaled=abs(k - 1) > 1e-12)
 
 
 def build_d_ctx(base_ctx, acc, prices, equity, hist, dec_recent):
-    """用 D 组自己的账户与记忆覆盖 A 组的：决策看到的持仓必须就是 D 组实际执行的持仓。"""
+    """用 D 组自己的账户与记忆覆盖 A 组的，并剥离 A 组 worker_report 与 jobs 防持仓/思路泄题。"""
     ctx = copy.deepcopy(base_ctx)
     ctx['account'] = acc.snapshot(prices, as_of=base_ctx.get('as_of'), equity=equity)
     ctx['previous'] = None
+    ctx['jobs'] = []
+    ctx['archived_jobs'] = 0
+    if isinstance(ctx.get('evidence'), list):
+        ctx['evidence'] = [f for f in ctx['evidence'] if f.get('metric') != 'worker_report']
+        ctx['evidence_count'] = len(ctx['evidence'])
     mem = base_ctx.get('memory') or {}
     weights = {s: round(float(q) * prices.get(s, 0.0) / equity, 4)
                for s, q in acc.pos.items() if float(q) > 0 and prices.get(s, 0.0) > 0 and equity > 0}
@@ -277,7 +321,7 @@ def build_d_ctx(base_ctx, acc, prices, equity, hist, dec_recent):
 
 
 async def run_d(run_dir: Path, *, model: str, base_url: str, concurrency: int = 1, limit: int = 0,
-                out_name: str = 'd_decisions.jsonl'):
+                out_name: str = 'd_decisions.jsonl', resume: bool = True):
     from zhiheng.llm import make_agent
     instr = (ROOT / 'zhiheng' / 'prompts' / 'weight_v1.txt').read_text(encoding='utf-8')
     agent = make_agent(model, base_url=base_url, instructions=instr)
@@ -286,6 +330,20 @@ async def run_d(run_dir: Path, *, model: str, base_url: str, concurrency: int = 
         print(f'注意：D 组为逐日串行闭环（决策账户必须等于执行账户），忽略 --concurrency={concurrency}', flush=True)
     acc = SimAccount(ld['init_cash'])
     rows, hist, dec_recent = [], [], []
+    out_path = run_dir / out_name
+    existing_by_day: dict[int, dict] = {}
+    if resume and out_path.exists():
+        for line in out_path.read_text(encoding='utf-8').splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(r, dict) and isinstance(r.get('day'), int):
+                existing_by_day[r['day']] = r
+        if existing_by_day:
+            print(f'断点续跑：从 {out_path.name} 载入 {len(existing_by_day)} 个已完成决策日', flush=True)
     done = 0
     for day in sorted(ld['acct']):
         if limit and done >= limit:
@@ -294,29 +352,55 @@ async def run_d(run_dir: Path, *, model: str, base_url: str, concurrency: int = 
         acc.settle(day, prices)
         equity = acc.equity(prices)
         acc.mark(day, prices, equity)
-        hist.append(dict(day=day, date=_date_of(day), equity=round(equity, 2),
-                         cash_pct=round(100.0 * acc.cash / equity, 1) if equity else None,
-                         n_pos=len(acc.pos)))
         tg = ld['targets'].get(day)
         if tg is None:
+            hist.append(dict(day=day, date=_date_of(day), equity=round(equity, 2),
+                             cash_pct=round(100.0 * acc.cash / equity, 1) if equity else None,
+                             n_pos=len(acc.pos)))
             continue   # A 当天没有发布组合（wait），各组都不动
         done += 1
+        if day in existing_by_day:
+            # 严格按已落盘决策重放至闭环账户与记忆，跳过重复模型调用
+            prev = existing_by_day[day]
+            if not tg:
+                acc.queue(day, [], prices, equity)
+                dec_recent.append(dict(day=day, action='publish', target=[], why_better='', reason='A 组清仓，D 组同步清仓'))
+            elif prev.get('valid') and prev.get('target') is not None:
+                acc.queue(day, prev['target'], prices, equity)
+                dec_recent.append(dict(day=day, action='publish', target=prev['target'],
+                                       why_better=(prev.get('why_better') or '')[:300],
+                                       reason=(prev.get('reason') or '')[:200]))
+            rows.append(prev)
+            hist.append(dict(day=day, date=_date_of(day), equity=round(equity, 2),
+                             cash_pct=round(100.0 * acc.cash / equity, 1) if equity else None,
+                             n_pos=len(acc.pos)))
+            continue
         rec = dict(day=day, date=_date_of(day), d_equity=equity)
         if not tg:
             # A 清仓：D 组同样清仓（不调模型），必须落单，否则只有 D 组继续扛着旧仓位
-            acc.queue(day, [], prices, equity)
-            rec.update(S=[], n=0, W=0.0, valid=True, cleared=True, errors=[], target=[],
+            ord_res = acc.queue(day, [], prices, equity)
+            rec.update(S=[], n=0, W=0.0, valid=True, cleared=True,
+                       errors=list(ord_res.get('errors') or []), target=[],
                        deviates_from_equal=False)
             rows.append(rec)
             dec_recent.append(dict(day=day, action='publish', target=[], why_better='', reason='A 组清仓，D 组同步清仓'))
+            hist.append(dict(day=day, date=_date_of(day), equity=round(equity, 2),
+                             cash_pct=round(100.0 * acc.cash / equity, 1) if equity else None,
+                             n_pos=len(acc.pos)))
+            _write_jsonl_atomic(out_path, rows)
             continue
         entry = ld['contexts'].get(day)
         if not entry:
             rec.update(valid=False, errors=['no_context'], target=None)
             rows.append(rec)
+            hist.append(dict(day=day, date=_date_of(day), equity=round(equity, 2),
+                             cash_pct=round(100.0 * acc.cash / equity, 1) if equity else None,
+                             n_pos=len(acc.pos)))
+            _write_jsonl_atomic(out_path, rows)
             continue
         S = [t['symbol'] for t in tg]
         W = sum(float(t['weight']) for t in tg)
+        # 与 simworld.py 同口径：决策时 memory.history 不包含当日（决策后再 append）
         ctx_d = build_d_ctx(entry['context'], acc, prices, equity, hist, dec_recent)
         live = {f['id'] for f in (ctx_d.get('evidence') or [])}
         ctx_d['weighting_assignment'] = assignment_block(S, W)
@@ -324,7 +408,7 @@ async def run_d(run_dir: Path, *, model: str, base_url: str, concurrency: int = 
         rec.update(S=S, n=len(S), W=round(W, 6))
         try:
             out = (await asyncio.wait_for(agent.run(payload), 900)).output
-            v = validate_d(out, S, W)
+            v = validate_d(out, S, W, live_evidence=live)
             ev = list(getattr(out, 'evidence', []) or [])
             rec.update(valid=v['valid'], errors=v['errors'],
                        evidence_dropped=sum(1 for x in ev if x not in live),
@@ -338,7 +422,9 @@ async def run_d(run_dir: Path, *, model: str, base_url: str, concurrency: int = 
                 eq_w = W / len(S)
                 rec['max_dev_from_equal'] = round(max(abs(w[s] - eq_w) for s in S), 6)
                 rec['deviates_from_equal'] = rec['max_dev_from_equal'] >= DEV_TOL
-                acc.queue(day, v['target'], prices, equity)
+                ord_res = acc.queue(day, v['target'], prices, equity)
+                if ord_res.get('errors'):
+                    rec['broker_errors'] = ord_res['errors']
                 dec_recent.append(dict(day=day, action='publish', target=v['target'],
                                        why_better=rec['why_better'][:300], reason=rec['reason'][:200]))
             else:
@@ -347,12 +433,16 @@ async def run_d(run_dir: Path, *, model: str, base_url: str, concurrency: int = 
         except Exception as e:  # network / parse failure counts as an invalid D output
             rec.update(valid=False, errors=[f'exception:{type(e).__name__}:{str(e)[:200]}'], target=None)
         rows.append(rec)
+        hist.append(dict(day=day, date=_date_of(day), equity=round(equity, 2),
+                         cash_pct=round(100.0 * acc.cash / equity, 1) if equity else None,
+                         n_pos=len(acc.pos)))
+        # 逐日原子增量落盘，防止长跑中断丢失已完成调用或写坏文件
+        _write_jsonl_atomic(out_path, rows)
         print(json.dumps(dict(day=rec['day'], valid=rec.get('valid'), dev=rec.get('deviates_from_equal'),
                               errors=(rec.get('errors') or [])[:2]), ensure_ascii=False), flush=True)
     rows.sort(key=lambda r: r['day'])
-    out = run_dir / out_name
-    out.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
-    print('wrote', out, len(rows))
+    _write_jsonl_atomic(out_path, rows)
+    print('wrote', out_path, len(rows))
     return rows
 
 
@@ -390,15 +480,19 @@ def build_report(run_dir: Path, d_file: Path | None = None):
         d_valid = sum(1 for r in d_rows if r.get('valid'))
         d_dev = sum(1 for r in d_rows if r.get('valid') and r.get('deviates_from_equal'))
 
-    # 一致性校验：run_d 逐日记录的 D 组权益必须与重放结果完全一致（决策账户 === 执行账户）
+    # 一致性校验：run_d 逐日记录的 D 组权益必须与重放结果完全一致，且覆盖全部 A 组发布日
     d_replay_check = None
     if 'D' in res:
         replay_eq = {x['day']: x['equity'] for x in res['D']['daily']}
         diffs = [abs(float(r['d_equity']) - replay_eq[r['day']]) for r in d_rows
                  if r.get('d_equity') is not None and r['day'] in replay_eq]
         max_diff = max(diffs) if diffs else None
+        expected_days = set(ld['targets'].keys())
+        covered_days = {r['day'] for r in d_rows}
+        missing_days = sorted(expected_days - covered_days)
         d_replay_check = dict(checked=len(diffs), max_abs_diff=max_diff,
-                              ok=(max_diff is not None and max_diff < 1e-4))
+                              missing_days=missing_days,
+                              ok=(max_diff is not None and max_diff < 1e-4 and not missing_days))
 
     rows = []
     for g in ('A', 'B', 'C', 'D'):
@@ -436,14 +530,21 @@ def main():
     ap.add_argument('--d-file', default=None)
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--out-name', default='d_decisions.jsonl')
+    ap.add_argument('--no-resume', action='store_true', help='忽略已有 d_decisions.jsonl 从头重跑')
     a = ap.parse_args()
     rd = Path(a.run_dir)
-    if not rd.is_absolute():
+    if not rd.is_absolute() and not rd.exists():
         rd = ROOT / rd
     if a.cmd == 'd':
-        asyncio.run(run_d(rd, model=a.model, base_url=a.base_url, concurrency=a.concurrency, limit=a.limit, out_name=a.out_name))
+        asyncio.run(run_d(rd, model=a.model, base_url=a.base_url, concurrency=a.concurrency,
+                          limit=a.limit, out_name=a.out_name, resume=not a.no_resume))
         return
-    df = Path(a.d_file) if a.d_file else rd / 'd_decisions.jsonl'
+    if a.d_file:
+        df = Path(a.d_file)
+        if not df.is_absolute() and not df.exists():
+            df = ROOT / df
+    else:
+        df = rd / 'd_decisions.jsonl'
     rep, res, d_rows = build_report(rd, df)
     (rd / 'r5_report.json').write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding='utf-8')
     for g, r in res.items():

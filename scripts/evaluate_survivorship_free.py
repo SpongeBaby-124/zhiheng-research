@@ -79,6 +79,7 @@ def sim(daily_dates, data, weights_by_period, fee=FEE, delist_loss=DELIST_LOSS):
     delist_events = []
     nav = 1.0
     holdings = {}      # 币 -> 持仓市值（以初始净值为 1）
+    last_price = {}    # 币 -> 最近一次有效收盘价（用于中间停牌复牌日一次性补记真实跳空收益）
     cash_val = 1.0
     for e, x, w in weights_by_period:
         if not (e in daily_dates and x in daily_dates):
@@ -89,21 +90,38 @@ def sim(daily_dates, data, weights_by_period, fee=FEE, delist_loss=DELIST_LOSS):
         nav_after_cost = nav * (1 - cost_frac)
         holdings = {s: nav_after_cost * wt for s, wt in w.items() if wt > 0}
         cash_val = nav_after_cost - sum(holdings.values())
+        last_price = {}
+        for sym in list(holdings):
+            s = data.get(sym)
+            if s and e.isoformat() in s['idx']:
+                last_price[sym] = s['close'][s['idx'][e.isoformat()]]
+            elif not s or e.isoformat() > s['dates'][-1]:
+                # 入场日已退市：按退市折价结算为现金
+                cash_val += holdings.pop(sym) * (1 - delist_loss)
+                delist_events.append(dict(sym=sym, last_date=s['dates'][-1] if s else None,
+                                          period_start=e.isoformat(), loss=delist_loss))
         d = e
         first = True
         while d < x:
             nxt = d + timedelta(days=1)
+            nxt_s = nxt.isoformat()
             for sym in list(holdings):
                 s = data.get(sym)
-                if s and d.isoformat() in s['idx'] and nxt.isoformat() in s['idx']:
-                    i = s['idx'][d.isoformat()]
-                    holdings[sym] *= s['close'][i + 1] / s['close'][i]
-                elif not s or nxt.isoformat() > s['dates'][-1]:
+                if s and nxt_s in s['idx']:
+                    px_nxt = s['close'][s['idx'][nxt_s]]
+                    px_prev = last_price.get(sym)
+                    if px_prev is None and d.isoformat() in s['idx']:
+                        px_prev = s['close'][s['idx'][d.isoformat()]]
+                    if px_prev and px_prev > 0:
+                        holdings[sym] *= px_nxt / px_prev
+                    last_price[sym] = px_nxt
+                elif not s or nxt_s > s['dates'][-1]:
                     # 数据到此结束：视为退市，计提折价损失后变现为现金
                     cash_val += holdings.pop(sym) * (1 - delist_loss)
+                    last_price.pop(sym, None)
                     delist_events.append(dict(sym=sym, last_date=s['dates'][-1] if s else None,
                                               period_start=e.isoformat(), loss=delist_loss))
-                # 其余缺数据情形（中间停牌）按持平处理
+                # 中间停牌：暂按最近有效价估值，保留 last_price 待复牌日一次性补记完整跳空收益
             prev_nav = nav_before if first else nav
             nav = sum(holdings.values()) + cash_val
             rets.append(nav / prev_nav - 1 if prev_nav > 0 else 0.0)
@@ -200,15 +218,29 @@ def main():
         wb = {'BTCUSDT': 1.0}
         periods_1.append((e, x, w1)); periods_3.append((e, x, w3))
         periods_mkt.append((e, x, wm)); periods_btc.append((e, x, wb))
-        # forward 7d from entry day close to next entry day close
+        # forward 7d from entry day close to exit day close（持有期退市按 DELIST_LOSS 折价纳入，防 KeyError 与幸存者偏差回流）
         fw = {}
+        e_s, x_s = e.isoformat(), x.isoformat()
         for s in U:
             sd_ = data[s]
-            if e.isoformat() in sd_['idx'] and x.isoformat() in sd_['idx']:
-                fw[s] = sd_['close'][sd_['idx'][x.isoformat()]] / sd_['close'][sd_['idx'][e.isoformat()]] - 1
-        if len(fw) >= 5:
+            if e_s in sd_['idx'] and x_s in sd_['idx']:
+                fw[s] = sd_['close'][sd_['idx'][x_s]] / sd_['close'][sd_['idx'][e_s]] - 1
+            elif e_s in sd_['idx']:
+                # 持有期内停牌/退市：按最后可见价叠加退市折价（若是退市）计入实现收益
+                idxs = [j for dd, j in sd_['idx'].items() if e_s <= dd <= x_s]
+                last_px = sd_['close'][max(idxs)]
+                entry_px = sd_['close'][sd_['idx'][e_s]]
+                if entry_px > 0:
+                    delisted = x_s > sd_['dates'][-1]
+                    mult = (1.0 - DELIST_LOSS) if delisted else 1.0
+                    fw[s] = (last_px / entry_px) * mult - 1.0
+            elif x_s > sd_['dates'][-1]:
+                fw[s] = -DELIST_LOSS
+        if len(fw) >= 5 and pick1 in fw:
             common = [s for s in U if s in fw]
-            ics.append(_spearman([sig[s] for s in common], [fw[s] for s in common]))
+            ic = _spearman([sig[s] for s in common], [fw[s] for s in common])
+            if ic is not None:
+                ics.append(ic)
             excess7.append(fw[pick1] - sum(fw[s] for s in common) / len(common))
 
     r1, dd1, del1 = sim(daily, data, periods_1)
@@ -225,20 +257,23 @@ def main():
                     symbols_delisted_before_end=sum(1 for s in data if activity[s][1] < END.isoformat()),
                     delist_loss=DELIST_LOSS),
         periods=len(periods_1),
-        eligible=dict(min=min(elig_sizes), max=max(elig_sizes), mean=round(sum(elig_sizes)/len(elig_sizes), 1)),
+        eligible=(dict(min=min(elig_sizes), max=max(elig_sizes), mean=round(sum(elig_sizes)/len(elig_sizes), 1))
+                  if elig_sizes else {}),
         strategies=dict(
             top1=dict(all=_stats(r1), by_year=stats_by_year(r1, dd1), switches=None),
             top3=_stats(r3), top3_by_year=stats_by_year(r3, dd1),
             market=_stats(rm), market_by_year=stats_by_year(rm, dd1),
             btc=_stats(rb), btc_by_year=stats_by_year(rb, dd1),
         ),
-        top1_switches=sum(1 for i in range(1, len(periods_1)) if periods_1[i][2] != periods_1[i-1][2]),
+        top1_switches=(1 if periods_1 else 0) + sum(1 for i in range(1, len(periods_1)) if periods_1[i][2] != periods_1[i-1][2]),
         blocks_180d=dict(top1=blocks(r1, dd1), market=blocks(rm, dd1)),
-        rank_ic=dict(mean=round(sum(ics)/len(ics), 5), t=tstat(ics),
-                     positive_ratio=round(sum(1 for v in ics if v > 0)/len(ics), 3), n=len(ics)),
-        top1_fwd7_excess=dict(mean_pct=round(100*sum(excess7)/len(excess7), 3),
-                              hit_rate=round(sum(1 for v in excess7 if v > 0)/len(excess7), 3),
-                              t=tstat(excess7), n=len(excess7)),
+        rank_ic=(dict(mean=round(sum(ics)/len(ics), 5), t=tstat(ics),
+                      positive_ratio=round(sum(1 for v in ics if v > 0)/len(ics), 3), n=len(ics))
+                 if ics else dict(mean=None, t=None, positive_ratio=None, n=0)),
+        top1_fwd7_excess=(dict(mean_pct=round(100*sum(excess7)/len(excess7), 3),
+                               hit_rate=round(sum(1 for v in excess7 if v > 0)/len(excess7), 3),
+                               t=tstat(excess7), n=len(excess7))
+                          if excess7 else dict(mean_pct=None, hit_rate=None, t=None, n=0)),
         distinct_top1=len(picked_counts),
         top1_top10=[[s, n] for s, n in sorted(picked_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]],
         distinct_top15=len(top15_counts),

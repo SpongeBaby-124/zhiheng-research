@@ -14,14 +14,18 @@ def load_prompt(name=None):
     return p.read_text(encoding='utf-8').strip()
 
 
-PLANNER_INSTRUCTIONS = load_prompt()
+try:
+    PLANNER_INSTRUCTIONS = load_prompt()
+except OSError:
+    # 避免运行期传入非法 ZHIHENG_PROMPT 环境变量直接阻断整个包导入
+    PLANNER_INSTRUCTIONS = (PROMPT_DIR / 'expert_v1.txt').read_text(encoding='utf-8').strip()
 
 
 class PydanticPlanner:
     def __init__(self, model=None, *, agent=None):
         if agent is None:
             from pydantic_ai import Agent  # optional dependency, not used by offline engine
-            agent = Agent(model, output_type=Decision, instructions=PLANNER_INSTRUCTIONS)
+            agent = Agent(model, output_type=Decision, instructions=load_prompt())
         self.agent = agent
 
     async def __call__(self, context):

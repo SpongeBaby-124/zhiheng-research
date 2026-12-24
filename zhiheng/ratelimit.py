@@ -15,6 +15,7 @@ ZHIHENG_RATE_LOCK_DIR (default /tmp/zhiheng-ratelimit).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import random
 import tempfile
@@ -122,12 +123,40 @@ class BackoffTransport(httpx.AsyncBaseTransport):
             token = await self.slots.acquire()
             err = None
             resp = None
+            retry_resp = None
+            bad_empty_finish = False
             try:
                 resp = await self.inner.handle_async_request(request)
+                if resp.status_code in RETRY_STATUS and attempt < self.max_retries:
+                    await resp.aread()
+                    await resp.aclose()
+                    retry_resp = resp
+                else:
+                    # 兜底上游偶发畸形响应：在持槽与传输异常保护内读完 JSON 响应体再释放槽位，
+                    # 既防止响应未读完提前突破并发上限，又能在 aread() 断连时正常退避重试
+                    ctype = (resp.headers.get('content-type') or '').lower()
+                    if resp.status_code == 200 and 'json' in ctype:
+                        raw = await resp.aread()
+                        if attempt < self.max_retries:
+                            try:
+                                data = json.loads(raw)
+                                choices = data.get('choices') if isinstance(data, dict) else None
+                                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                                    if choices[0].get('finish_reason') == '':
+                                        bad_empty_finish = True
+                            except Exception:
+                                pass
+                            if bad_empty_finish:
+                                await resp.aclose()
             except (httpx.TransportError, OSError) as exc:
                 err = exc
+                if resp is not None:
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
             finally:
-                # 无论成功还是传输层异常，必须先释放并发槽位再退避等待
+                # 无论成功、重试还是传输异常，必须先释放并发槽位再退避等待
                 self.slots.release(token)
             if err is not None:
                 if attempt >= self.max_retries:
@@ -137,10 +166,14 @@ class BackoffTransport(httpx.AsyncBaseTransport):
                 self.retries += 1
                 await self._sleep(delay)
                 continue
-            if resp.status_code in RETRY_STATUS and attempt < self.max_retries:
-                await resp.aread()
-                await resp.aclose()
-                delay = self._delay(resp, attempt)
+            if retry_resp is not None:
+                delay = self._delay(retry_resp, attempt)
+                attempt += 1
+                self.retries += 1
+                await self._sleep(delay)
+                continue
+            if bad_empty_finish:
+                delay = self._delay(None, attempt)
                 attempt += 1
                 self.retries += 1
                 await self._sleep(delay)

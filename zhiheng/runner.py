@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 from pathlib import Path
 import time
@@ -50,8 +51,19 @@ def validate_config(cfg):
         raise ValueError('window_days must be a positive integer')
     if cfg['interval'] not in ('1d', '4h', '1h'):
         raise ValueError('unsupported interval')
-    if int(cfg.get('review_hours', 24)) <= 0 or int(cfg.get('expires_hours', 72)) <= 0:
+    rev_h = cfg.get('review_hours', 24)
+    exp_h = cfg.get('expires_hours', 72)
+    if isinstance(rev_h, bool) or isinstance(exp_h, bool) or int(rev_h) <= 0 or int(exp_h) <= 0:
         raise ValueError('review_hours/expires_hours must be positive')
+    for int_k in ('slots', 'max_rounds', 'max_add'):
+        if int_k in cfg:
+            v = cfg[int_k]
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise ValueError(f'{int_k} must be a positive integer')
+    if 'timeout' in cfg:
+        tv = cfg['timeout']
+        if isinstance(tv, bool) or not isinstance(tv, (int, float)) or float(tv) <= 0:
+            raise ValueError('timeout must be positive')
     if 'context_bytes' in cfg:
         raise ValueError('context_bytes is derived from the model: set "model" (and optional "context_fraction") instead')
     if not isinstance(cfg.get('model'), str) or not cfg['model'].strip():
@@ -66,9 +78,23 @@ def load_config(path):
     return validate_config(json.loads(Path(path).read_text(encoding='utf-8')))
 
 
+def _safe_raw_path(raw_dir: Path, ref: str) -> Path:
+    """将 fact['ref'] 映射到 raw_dir 下并严格防路径穿越/绝对路径逃逸。"""
+    rel = (ref or '').split('#', 1)[0]
+    p = Path(rel)
+    if p.is_absolute():
+        raise ValueError('absolute raw path forbidden')
+    base = Path(raw_dir).resolve()
+    target = (base / p).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError('raw path escapes raw_dir')
+    return target
+
+
 def build_fact(obs, cfg, prev_id=None):
     """Turn an adapter observation into a ledger Fact with a deterministic ID."""
     available = int(obs['available_ms']) // (TICK_SECONDS * 1000)
+    # 沿用协议契约：ID 中的日期为可见日 available_ms 对应的 UTC 日期（见 test_simworld_label.py）
     day = datetime.fromtimestamp(int(obs['available_ms']) / 1000, timezone.utc).strftime('%Y-%m-%d')
     fid = f"ret{obs['window']}d:{obs['symbol']}:{day}"
     return Fact(
@@ -78,12 +104,21 @@ def build_fact(obs, cfg, prev_id=None):
         replaces=prev_id if prev_id and prev_id != fid else None)
 
 
-def _live_id(log, subject, metric):
-    facts = [f for f in live_facts(log.view()).values()
-             if f['subject'] == subject and f['metric'] == metric]
+def _live_id(log, subject, metric, *, exclude_id=None):
+    """查找可被新事实取代的上一条活跃事实 ID；若 exclude_id 已存在则复用其原 replaces 保证幂等。"""
+    view = log.view_readonly() if hasattr(log, 'view_readonly') else log.view()
+    if exclude_id is not None and exclude_id in view['facts']:
+        return view['facts'][exclude_id].get('replaces')
+    facts = [f for f in live_facts(view).values()
+             if f['subject'] == subject and f['metric'] == metric and f['id'] != exclude_id]
     if not facts:
         return None
     return sorted(facts, key=lambda f: (f['available'], f['id']))[-1]['id']
+
+
+def _fact_id_for_obs(obs):
+    day = datetime.fromtimestamp(int(obs['available_ms']) / 1000, timezone.utc).strftime('%Y-%m-%d')
+    return f"ret{obs['window']}d:{obs['symbol']}:{day}"
 
 
 def make_readers(adapter, log, cfg, raw_dir, now_ms_fn=None):
@@ -93,7 +128,8 @@ def make_readers(adapter, log, cfg, raw_dir, now_ms_fn=None):
         obs = await asyncio.to_thread(
             adapter.window_return, ticket['subject'], interval=cfg['interval'],
             window=int(cfg['window_days']), now_ms=(now_ms_fn() if now_ms_fn else None))
-        report(build_fact(obs, cfg, _live_id(log, obs['symbol'], cfg['metric'])))
+        fid = _fact_id_for_obs(obs)
+        report(build_fact(obs, cfg, _live_id(log, obs['symbol'], cfg['metric'], exclude_id=fid)))
 
     async def coverage(ticket, report):
         result = research.investigate(question=ticket['question'], scope=[ticket['subject']],
@@ -149,7 +185,9 @@ def run_once(*, config, db, raw_dir=None, adapter=None, clock=None, fetch=True):
             engine.open(universe=cfg['universe'], metric=cfg['metric'], sources=cfg['sources'], tick=now_tick)
         engine.recover()
         view = log.view()
-        tick = max(now_tick, view['tick'])
+        if now_tick < view['tick']:
+            raise ValueError(f"clock must be monotone: {now_tick} < {view['tick']}")
+        tick = now_tick
         if tick > view['tick']:
             engine.advance(tick)
         universe = list(log.view()['cfg']['universe'])
@@ -165,7 +203,8 @@ def run_once(*, config, db, raw_dir=None, adapter=None, clock=None, fetch=True):
                 except Exception as exc:  # missing data is a gap, not a zero
                     unavailable.append(dict(symbol=symbol, error=f'{type(exc).__name__}: {str(exc)[:160]}'))
                     continue
-                fact = build_fact(obs, cfg, _live_id(log, symbol, cfg['metric']))
+                fid = _fact_id_for_obs(obs)
+                fact = build_fact(obs, cfg, _live_id(log, symbol, cfg['metric'], exclude_id=fid))
                 try:
                     new = engine.ingest(fact)
                 except ValueError as exc:
@@ -226,10 +265,10 @@ def verify_ledger(db, raw_dir=None, revision=None):
         for fact in live_facts(view).values():
             if not fact['ref'].startswith('klines/'):
                 continue
-            raw = raw_dir / fact['ref'].split('#', 1)[0]
             try:
+                raw = _safe_raw_path(raw_dir, fact['ref'])
                 rec = recompute_window_return(raw)
-                ok = str(rec['value']) == str(fact['value'])
+                ok = Decimal(str(rec['value'])) == Decimal(str(fact['value']))
                 stored, got = fact['value'], str(rec['value'])
             except Exception as exc:
                 ok, stored, got = False, fact['value'], f'error: {type(exc).__name__}'
