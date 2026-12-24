@@ -1,60 +1,64 @@
-# 知衡 · 自主投研 Agent
+English | [中文](README.zh.md)
 
-**项目代号：** `zhiheng-research`　｜　**阶段：** 已实现离线研究编排内核 v0.2（未接真实行情）　｜　**首个市场适配：** 币安
+> Detailed docs under `docs/` are currently written in Chinese.
 
-**一句话简介：给出研究目标，不必先给标的。知衡在授权范围内发现候选，以当时可知的事实比较方案，并在依据变化时重新判断。**
+# Zhiheng · Autonomous Investment Research Agent
 
-“知”是区分此刻知道什么、还不知道什么；“衡”是用同一把尺比较候选，包括继续维持原方案。知衡不是币安专用项目。币安是它第一次面向真实市场的应用；未来接入 A 股、港股、美股或其他资产时，改变的是数据适配和委托范围，不是这套研究方法。
+**Project codename:** `zhiheng-research` ｜ **Stage:** offline research-orchestration kernel v0.2 is implemented (no live market feed yet) ｜ **First market adapter:** Binance
 
-## 制作背景：为什么不能止于一份研报
+**One-line summary: give a research goal, not a list of tickers. Zhiheng discovers candidates within the authorized scope, compares proposals using the facts knowable at the time, and re-judges when the basis changes.**
 
-假设昨天研究后，A 比 B 更符合用户目标。今天 B 的一条关键披露被更正。昨天的结论在当时可能完全合理，但今天再把昨天的报告交给用户，就没有回答最重要的问题：**更正触及了哪项判断，B 是否已超过 A，还有没有之前没入围的 C？**
+"Zhi" (知) is knowing what is known right now versus what is not yet known; "Heng" (衡) is weighing candidates — including keeping the current plan — with the same yardstick. Zhiheng is not a Binance-only project. Binance is its first application to a real market; connecting A-shares, Hong Kong stocks, US stocks or other assets changes the data adapters and the mandate scope, not this research method.
 
-出于这个需求，知衡不从“为指定标的写报告”出发，而从长期研究委托出发。将每轮材料冻结为事实快照，保留判断所依赖的证据；把调查和比较放进一个有约束的流程；新信息到来时，既复核原方案，也给新候选以挑战它的机会。
+## Motivation: why a research report is not enough
 
-## 项目目的与服务对象
+Suppose that after yesterday's research, A fits the user's goal better than B. Today one key disclosure from B gets corrected. Yesterday's conclusion may have been perfectly reasonable at the time, but handing yesterday's report to the user today fails to answer the most important questions: **which judgment does the correction touch, has B overtaken A, and is there a previously unshortlisted C?**
 
-服务于这样一种用户：想指定研究方向、期限和禁区，但不想逐个选择资产、追每份披露、重复发起调查。项目要交付三个能被核验的结果：
+This is why Zhiheng does not start from "write a report for a given ticker" but from a long-running research mandate. It freezes each round's material into a fact snapshot and keeps the evidence behind each judgment; it puts investigation and comparison into a constrained process; when new information arrives, it re-examines the current plan and also gives new candidates a chance to challenge it.
 
-1. **方案从哪里来。** 用户能看到候选覆盖范围、比较规则、当前优选、最强备选，以及不作调整是否更合理。
-2. **方案凭什么仍然成立。** 每条决定性判断能回溯到当时有效的数据。无法区分优劣时说明缺口，不用一个貌似精确的分数代替证据。
-3. **什么变化足以改判。** 每轮留下复核条件，下次清楚说明“因为哪条事实变化，调整了什么”，或“为什么没有调整”。
+## Purpose and audience
 
-这里的“最优”是相对于用户的目标、约束、候选范围和知识时点而言。只有能证明覆盖全部可行方案时才称为模型下的最优；否则说明是已覆盖范围内最佳，或当前尚不能判断。不以未来收益作承诺。
+It serves a user who wants to set the research direction, horizon and exclusions, but does not want to pick assets one by one, chase every disclosure or re-initiate investigations. The project delivers three verifiable results:
 
-## 产品如何工作
+1. **Where the proposal comes from.** The user can see candidate coverage, the comparison rule, the current pick, the strongest alternative, and whether leaving things unchanged is more reasonable.
+2. **Why the proposal still holds.** Every decisive judgment traces back to data that was valid at the time. When options cannot be distinguished, it states the gap instead of replacing evidence with a seemingly precise score.
+3. **What change would justify a different call.** Each round leaves review conditions, and the next round states clearly "which fact changed and what was adjusted", or "why nothing was adjusted".
 
-**接受委托 → 建立事实快照 → 扫描并比较候选 → 针对可能改变结果的缺口补证 → 保存本轮方案及复核条件。**
+"Optimal" here is relative to the user's goal, constraints, candidate scope and knowledge time. It is called optimal under the model only when full coverage of feasible proposals can be proven; otherwise it reports the best within the covered scope, or that no judgment is currently possible. No promise is made about future returns.
 
-事实被更正或过期时，只重算受影响的判断，再放回整个授权范围中比较。新候选出现时也能启动复核，不必等当前第一名先出错。有向图用来表达取证步骤和证据依赖，不要求使用图数据库。
+## How the product works
 
-| 知衡自己掌握 | 可以自行实现，也可以接第三方 |
+**Accept mandate → build fact snapshot → scan and compare candidates → fill gaps that could change the outcome → save this round's proposal and review conditions.**
+
+When a fact is corrected or expires, only the affected judgments are recomputed, then compared again within the full authorized scope. New candidates can trigger a review too, without waiting for the current top pick to fail first. A directed graph expresses evidence-gathering steps and evidence dependencies; no graph database is required.
+
+| Owned by Zhiheng | Pluggable (build in-house or use third-party) |
 |---|---|
-| 委托与权限、事实板及历史快照、候选比较与裁决、方案版本、唤醒条件 | **市场数据能力**：列出可研究对象、返回带来源和时间的观测。**研究能力**：针对问题给出主张、证据、反证和缺口。 |
+| Mandate and permissions, fact board and historical snapshots, candidate comparison and adjudication, proposal versions, wake-up conditions | **Market data capability**: list researchable instruments and return observations with source and timestamp. **Research capability**: for a question, return claims, evidence, counter-evidence and gaps. |
 
-核心不提供交易账户、下单、模拟成交或模拟/实盘模式。接入环境由外部决定。历史回放用于验证“当时知道什么，为什么如此判断”，不是建设模拟交易系统。
+The core provides no trading account, order placement, simulated fills or live/paper modes. The connected environment is decided outside. Historical replay validates "what was known at the time and why the judgment was made" — it is not a simulated trading system.
 
-## 首版交付与边界
+## First-version scope and boundaries
 
-| 里程碑 | 要证明的事 |
+| Milestone | What it must prove |
 |---|---|
-| M1 · 通用核心 | 没有币安连接、网络或模型密钥也能用离线事实完成比较、证据失效和旧结论回放。 |
-| M2 · 首次真实应用 | 接入币安公开只读现货数据，在明确范围和截止时点下交付可独立复算的结果。币安特有字段留在适配器内。 |
-| M3 · 持续复核 | 新事实、新候选或有效期到达都能触发复核；重复消息不反复改方案；增量更新结果与同快照全量重算一致。 |
+| M1 · Generic core | With no Binance connection, network or model key, offline facts still allow comparison, evidence invalidation and replay of past conclusions. |
+| M2 · First real application | Connect Binance public read-only spot data and deliver independently recomputable results within a defined scope and cut-off. Binance-specific fields stay inside the adapter. |
+| M3 · Continuous review | New facts, new candidates or expiry can trigger a review; duplicate messages do not repeatedly change the proposal; incremental updates match a full recomputation on the same snapshot. |
 
-**v0.3 工程状态：** 已交付可运行的单决策者/并行金融研究工作者引擎、SQLite 事实和任务日志、有限集合比较器、压缩上下文与可选模型适配层。在 v0.2 内核之上补齐了币安公开只读现货适配器、可复算 raw 落盘、证据核验研究实现、确定性生产规划器、`zh` CLI 与每日复核 runner；LLM 规划器完成小批量只读验收。核心仍不包含交易账户/下单。详见[实施与验收报告](docs/m2-m3-report.md)。以上里程碑为产品目标，不代表全部通过。
+**v0.3 engineering status:** a runnable single-decider / parallel financial-research-worker engine, SQLite fact and task logs, a finite-set comparator, compressed context and an optional model adapter layer are in place. On top of the v0.2 kernel it adds a Binance public read-only spot adapter, recomputable raw dumps, an evidence-verifying research implementation, a deterministic production planner, the `zh` CLI and a daily review runner; the LLM planner has passed small-batch read-only acceptance. The core still contains no trading account or order placement. See the [implementation and acceptance report](docs/m2-m3-report.md). The milestones above are product goals and do not imply all have passed.
 
-**先运行**（在本项目目录下，Python 3.11+，macOS/Linux）：
+**Run first** (from this directory, Python 3.11+, macOS/Linux):
 
 ```sh
 python3 -m unittest discover -s tests -v
 python3 -m zhiheng.demo demo
 ```
 
-**给下一位开发 AI：** [引擎交接与技术选型](docs/engine-handoff.md) 是当前工程入口，含模块图、权限/传输边界、复跑命令与下一步；[开发验收规范](docs/development-and-validation.md) 保留完整产品目标。
+**For the next developer AI:** [Engine handoff and technology choices](docs/engine-handoff.md) is the current engineering entry point (module map, permission/transport boundaries, rerun commands, next steps); [Development and validation spec](docs/development-and-validation.md) keeps the full product goals.
 
-## 从这里开始
+## Start here
 
-- **产品与协作者：** 本首页是项目定位和范围的入口。
-- **实现 AI：** 阅读[开发与验收规范](docs/development-and-validation.md)第 1–6 节，再按第 8–9 节先交付 M1；不要从对接交易所开始。
-- **验证 AI：** 从同一规范第 7 节的人造数据、非加密资产离线验收和独立反例入手，再核对 M2 的真实只读响应。把“通用核心通过”和“币安适配通过”分开报告。
+- **Product people and collaborators:** this homepage is the entry point for positioning and scope.
+- **Implementation AI:** read sections 1–6 of [Development and validation spec](docs/development-and-validation.md), then deliver M1 following sections 8–9; do not start with an exchange integration.
+- **Validation AI:** start from section 7 (synthetic data, non-crypto offline acceptance, independent counter-examples), then check M2's real read-only responses. Report "generic core passes" and "Binance adapter passes" separately.
